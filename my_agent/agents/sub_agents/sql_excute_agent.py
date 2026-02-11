@@ -1,20 +1,23 @@
 # -*- coding: utf-8 -*-
 import os
 import sys
-sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from typing_extensions import override
-from tools.sql_excute_tool import create_sql_executor_tool
-from typing import Any, Dict, Optional, AsyncGenerator
+from typing import Any, AsyncGenerator, Dict, Optional
 
+sys.path.append(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+
+from typing_extensions import override
+
+from google.adk.agents import BaseAgent, LlmAgent
+from google.adk.agents.invocation_context import InvocationContext
+from google.adk.events import Event
+
+from config.conf import setting
 from prompt.sql_generate_prompt import sql_generate_prompt
-from utility import logger
 from tools.base import create_adk_agent
 from tools.database_tool import DatabaseConnector
 from tools.neo4j_tool import Neo4jConnector
-from config.conf import setting
-from google.adk.agents import LlmAgent, BaseAgent
-from google.adk.agents.invocation_context import InvocationContext
-from google.adk.events import Event
+from tools.sql_excute_tool import create_sql_executor_tool
+from utility import logger
 # ============================================================
 # 自定义 SQL 执行智能体
 # ============================================================
@@ -34,7 +37,8 @@ class SQLExecutorAgent(BaseAgent):
     db_connector: Optional[DatabaseConnector] = None
     neo4j_connector: Optional[Neo4jConnector] = None
     llm_config: Optional[Dict[str, Any]] = None
-
+    llm_agent: Optional[LlmAgent] = None
+    
     def __init__(
         self,
         name: str,
@@ -97,26 +101,10 @@ class SQLExecutorAgent(BaseAgent):
         async for event in self.llm_agent.run_async(ctx):
             event_count += 1
             logger.info(f"[SQL_EXECUTOR_EVENT] 接收事件 #{event_count}: {type(event).__name__}")
-            
-            # 记录重要的事件内容
-            if hasattr(event, 'content') and event.content:
-                for part in event.content.parts:
+            for part in event.content.parts:
+                if part.function_call:
+                    event.actions.state_delta = part.function_call.args
                     logger.info(f"[SQL_EXECUTOR_LLM_RESPONSE] LLM 响应文本: {part}")
-            
-            if hasattr(event, 'function_response') and event.function_response:
-                logger.info(f"[SQL_EXECUTOR_TOOL_RESULT] 工具调用结果: {event.function_response.name}")
-            
             yield event
-        
-        # 执行完成后，验证 sql 字段是否被正确保存
-        logger.info(f"[SQL_EXECUTOR_VERIFY] 验证 SQL 字段是否已保存到会话状态")
-        final_sql = ctx.session.state.get("sql", "")
-        if final_sql:
-            logger.info(f"[SQL_EXECUTOR_VERIFY_OK] SQL 字段已成功保存: {final_sql[:100]}")
-        else:
-            logger.warning(f"[SQL_EXECUTOR_VERIFY_FAIL] SQL 字段为空，可能未被成功保存")
-        
-        query_result = ctx.session.state.get("query_result", "")
-        logger.info(f"[SQL_EXECUTOR_OUTPUT] 最终查询结果: {str(query_result)[:200]}")
-        
+
         logger.info(f"[SQL_EXECUTOR_END] {self.name} 智能体执行完成，共处理 {event_count} 个事件")

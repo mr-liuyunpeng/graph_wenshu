@@ -619,7 +619,7 @@ def create_adk_agent(
     llm_config: dict = {},
     instruction: str = "",
     tools: List[Any] = None,
-    output_key: str = "response",
+    output_key: str = "",
     *args, **kwargs
 ) -> Optional["ADKLlmAgent"]:
     """

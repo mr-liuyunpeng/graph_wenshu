@@ -10,12 +10,9 @@ import os
 import sys
 import traceback
 from typing import Any, Dict, Optional
-
-from google.adk.a2a.utils.agent_to_a2a import to_a2a
-
-from agents.sub_agents.sql_plan_agent import get_sql_plan_agent
-
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from google.adk.a2a.utils.agent_to_a2a import to_a2a
+from agents.sub_agents.sql_plan_agent import get_sql_plan_agent
 from agents.sub_agents.sql_excute_agent import SQLExecutorAgent
 from utility import logger
 from prompt.plan_generate_prompt import generate_plan_prompt
@@ -136,6 +133,7 @@ class SQLGenerateSearchAgent:
                 "sql_plan": "",
                 "query_result": "",
                 "sql": "",
+                "error": ""
             }
             logger.info(f"[RUN_STATE_INIT_OK] 会话状态初始化完成，包含 {len(initial_state)} 个字段")
 
@@ -212,6 +210,17 @@ class SQLGenerateSearchAgent:
                 session_id=session.id
             )
             final_state = final_session.state if final_session else {}
+            
+            # 【关键修复】检查 SQLExecutorAgent 是否在执行过程中保存了 SQL
+            # 如果 final_state 中没有 sql，但 session 中有，则同步
+            logger.info(f"[RUN_STATE_SYNC] 检查是否需要同步 SQL 状态")
+            if not final_state.get("sql") and session and hasattr(session, 'state'):
+                if session.state.get("sql"):
+                    sql_from_session = session.state.get("sql")
+                    final_state["sql"] = sql_from_session
+                    logger.info(f"[RUN_STATE_SYNC_OK] 从当前会话同步 SQL: {sql_from_session[:100]}")
+                else:
+                    logger.warning(f"[RUN_STATE_SYNC_FAIL] 当前会话中也没有 SQL")
             logger.info(f"[RUN_STATE_FINAL] 最终会话状态: {final_state}")
             
             # 如果是 LoopAgent，组装 SQL 方案和查询结果
@@ -220,12 +229,18 @@ class SQLGenerateSearchAgent:
                 
                 sql_plan: str = final_state.get("sql_plan", "")
                 query_result = final_state.get("query_result", "")
+                sql = final_state.get("sql", "")
 
                 if sql_plan:
                     logger.info(f"[RUN_STATE_SQL_PLAN_CONTENT] 内容: {sql_plan[:300]}")
                 else:
                     logger.warning(f"[RUN_STATE_SQL_PLAN_EMPTY] SQL 方案为空")
-                    
+                
+                if sql:
+                    logger.info(f"[RUN_STATE_SQL_CONTENT] 内容: {sql[:300]}")
+                else:
+                    logger.warning(f"[RUN_STATE_SQL_EMPTY] SQL 语句为空")
+
                 if query_result:
                     logger.info(f"[RUN_STATE_QUERY_RESULT_CONTENT] 内容: {query_result[:300]}")
                 else:
