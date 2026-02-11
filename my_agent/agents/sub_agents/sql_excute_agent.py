@@ -3,7 +3,7 @@ import os
 import sys
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from typing_extensions import override
-from tools.sql_excute import create_sql_executor_tool
+from tools.sql_excute_tool import create_sql_executor_tool
 from typing import Any, Dict, Optional, AsyncGenerator
 
 from prompt.sql_generate_prompt import sql_generate_prompt
@@ -30,20 +30,16 @@ class SQLExecutorAgent(BaseAgent):
     """
     
     # Pydantic 字段声明
+    name: str = ""
     db_connector: Optional[DatabaseConnector] = None
     neo4j_connector: Optional[Neo4jConnector] = None
-    model: str = setting.DEFAULT_MODEL
     llm_config: Optional[Dict[str, Any]] = None
-    llm_agent: Optional[LlmAgent] = None
-    
-    model_config = {"arbitrary_types_allowed": True}
-    
+
     def __init__(
         self,
         name: str,
         db_connector: DatabaseConnector,
         neo4j_connector: Neo4jConnector,
-        model: str = setting.DEFAULT_MODEL,
         llm_config: Optional[Dict[str, Any]] = None
     ):
         """
@@ -53,17 +49,16 @@ class SQLExecutorAgent(BaseAgent):
             name: 智能体名称
             db_connector: 数据库连接器
             neo4j_connector: Neo4j 连接器
-            model: 使用的模型
             llm_config: LLM 配置
         """
         # 创建 SQL 执行工具
         execute_sql_tool = create_sql_executor_tool(db_connector)
         llm_agent = create_adk_agent(
-            name="SQLExecutorLLM",
+            name=name,
             llm_config=llm_config,
             instruction=sql_generate_prompt,
             tools=[execute_sql_tool],  # 无需工具，仅生成方案
-            output_key="query_result"  # 将输出保存到 sql_plan 状态键
+            output_key="query_result"  # 将输出保存到 query_result 状态键
         )
         # 调用 BaseAgent 初始化（必须先调用 super().__init__）
         super().__init__(
@@ -77,7 +72,6 @@ class SQLExecutorAgent(BaseAgent):
         })
         self.db_connector = db_connector
         self.neo4j_connector = neo4j_connector
-        self.model = model
         self.llm_config = llm_config
         self.llm_agent = llm_agent
     

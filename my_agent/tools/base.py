@@ -627,7 +627,7 @@ def create_adk_agent(
     
     Args:
         name: Agent 名称
-        model: 模型名称 (可选，会根据配置自动选择)
+        llm_config: 模型配置
         instruction: 系统指令/提示词
         tools: 工具函数列表
         output_key: LLM 响应中主要文本内容的键（默认为 "response"）

@@ -129,13 +129,13 @@ class SQLGenerateSearchAgent:
             # - graph_info: 图谱信息（提供给 SQLPlanGenerator）
             # - sql_plan: SQL 方案（由 SQLPlanGenerator 生成）
             # - query_result: 查询结果（由 SQLExecutor 的 LlmAgent 生成）
-            # - sql: 执行的 SQL 语句（由 execute_sql_query 工具保存）
             logger.info(f"[RUN_STATE_INIT] 初始化会话状态")
             initial_state = {
                 "user_question": query,
                 "graph_info": graph_info or json.dumps(graph_data, ensure_ascii=False),
                 "sql_plan": "",
-                "query_result": ""
+                "query_result": "",
+                "sql": "",
             }
             logger.info(f"[RUN_STATE_INIT_OK] 会话状态初始化完成，包含 {len(initial_state)} 个字段")
 
@@ -153,7 +153,6 @@ class SQLGenerateSearchAgent:
                 state=initial_state
             )
             logger.info(f"[RUN_SESSION_CREATED] 会话创建成功，session_id: {session.id}")
-
             tool_errors = []
             event_count = 0
 
