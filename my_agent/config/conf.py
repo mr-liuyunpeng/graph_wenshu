@@ -76,6 +76,9 @@ class Settings(BaseSettings):
     DEFAULT_EMBEDDING_KEY: str = "sk-yzniabgxyibqpjmunttiryrsrurocxizvtcqafabbtxjudug"
 
 
+    # ===其他===
+    LITE_LLM_AVAILABLE: bool = True
+
 
     FTLANG_CACHE: str = os.path.join(ROOT_PATH, "resources/fast_langdetect")
     MAX_DOCUMENT_PROCESSING_REQUESTS: int = 10

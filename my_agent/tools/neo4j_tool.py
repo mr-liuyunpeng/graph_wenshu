@@ -1564,6 +1564,143 @@ class SemanticSearchTool(BaseTool):
                 error=f"语义搜索失败: {str(e)}"
             )
     
+    @classmethod
+    async def run_semantic_search(
+        self,
+        args: dict
+    ):
+        """执行语义搜索"""
+        try:
+            import asyncio
+            import sys
+            import os
+            
+            # 添加项目路径以导入必要的模块
+            sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+            
+            query = args.get("query")
+            top_k = args.get("top_k", 3)
+            self.neo4j = Neo4jConnector()
+            self.neo4j.connect()
+            if not query:
+                return self._create_tool_result(
+                    success=False,
+                    error="缺少查询问题参数"
+                )
+            
+            # 导入必要的模块
+            from tools.embedding_tool import EmbeddingService
+            from config.conf import setting
+            
+            
+            
+            # 创建 embedding 服务
+            embedding_config = {
+                "base_url": DEFAULT_EMBEDDING_BASE_URL,
+                "model": DEFAULT_EMBEDDING_MODEL,
+            }
+            embedding_service = EmbeddingService(embedding_config)
+            
+            # 将用户问题向量化
+            try:
+                # 尝试直接运行异步函数
+                embedding = await embedding_service.embed_text(query)
+                logger.info(f"[DEBUG] 获取到的向量长度: {len(embedding)}")
+            except RuntimeError:
+                # 如果事件循环已经在运行，使用线程池
+                import concurrent.futures
+                with concurrent.futures.ThreadPoolExecutor() as executor:
+                    future = executor.submit(asyncio.run, embedding_service.embed_text(query))
+                    embedding = future.result()
+            
+            # 在 Neo4j 中搜索：前几个表及一跳关联的表、字段及所属表和一跳关联的表、值及关联的字段表及一跳关联的表
+            results = self.neo4j.semantic_search_all_with_related(
+                embedding, "all", top_k=top_k
+            )
+            self.neo4j.disconnect()
+            tables = results.get("tables", [])
+            columns = results.get("columns", [])
+            text_values = results.get("text_values", [])
+            
+            # 如果没有任何匹配结果，返回警告而不是错误
+            if not tables and not columns and not text_values:
+                return self._create_tool_result(
+                    success=False,
+                    error="未在知识图谱中找到匹配的表、字段或值。请先执行 'learn' 命令学习数据库结构，或者提供更详细的查询描述。",
+                    data={
+                        "tables": [],
+                        "columns": [],
+                        "text_values": []
+                    }
+                )
+            
+
+            print(f"[DEBUG] semantic_search 结果:")
+            print(f"  ========== 表匹配结果 ({len(tables)} 个) ==========")
+            for i, t in enumerate(tables, 1):
+                table_name = t.get('table_name', 'unknown')
+                score = t.get('score', 0)
+                description = t.get('description', '无描述')
+                related_tables = t.get('related_tables', [])
+                logger.info(f"    {i}. [TABLE] 表名: {table_name} (相似度: {score:.4f})")
+                logger.info(f"       描述: {description[:80] if description else '无描述'}")
+                if related_tables:
+                    logger.info(f"       [LINK] 一跳关联表 ({len(related_tables)} 个):")
+                    for rel in related_tables:
+                        rel_name = rel.get('name', 'unknown')
+                        rel_type = rel.get('relationship', 'RELATED')
+                        logger.info(f"          - {rel_name} (关系: {rel_type})")
+                else:
+                    logger.info(f"       [LINK] 一跳关联表: 无")
+            
+            print(f"\n  ========== 字段匹配结果 ({len(columns)} 个) ==========")
+            for i, c in enumerate(columns, 1):
+                table_name = c.get('table_name', 'unknown')
+                column_name = c.get('column_name', 'unknown')
+                column_type = c.get('column_type', 'unknown')
+                score = c.get('score', 0)
+                column_desc = c.get('column_description', '无描述')
+                table_desc = c.get('table_description', '无描述')
+                logger.info(f"    {i}. [COLUMN] 字段: {table_name}.{column_name} [{column_type}] (相似度: {score:.4f})")
+                logger.info(f"       字段描述: {column_desc[:60] if column_desc else '无描述'}")
+                logger.info(f"       所属表: {table_name}")
+                logger.info(f"       表描述: {table_desc[:60] if table_desc else '无描述'}")
+            
+            print(f"\n  ========== 值匹配结果 ({len(text_values)} 个) ==========")
+            for i, v in enumerate(text_values, 1):
+                value = v.get('value', 'unknown')
+                table_name = v.get('table_name', 'unknown')
+                column_name = v.get('column_name', 'unknown')
+                column_type = v.get('column_type', 'unknown')
+                score = v.get('score', 0)
+                table_desc = v.get('table_description', '无描述')
+                logger.info(f"    {i}. [VALUE] 值: \"{value}\" (相似度: {score:.4f})")
+                logger.info(f"       关联字段: {table_name}.{column_name} [{column_type}]")
+                logger.info(f"       所属表: {table_name}")
+                logger.info(f"       表描述: {table_desc[:60] if table_desc else '无描述'}")
+
+            return self._create_tool_result(
+                success=True,
+                data={
+                    "tables": tables,
+                    "columns": columns,
+                    "text_values": text_values,
+                },
+                display_text=f"语义搜索完成，找到 {len(tables)} 个表、{len(columns)} 个字段、{len(text_values)} 个值"
+            )
+        except ImportError as e:
+            logger.error(f"导入模块失败: {traceback.format_exc()}")
+            return self._create_tool_result(
+                success=False,
+                error=f"导入模块失败: {str(e)}。请确保已安装必要的依赖。"
+            )
+        except Exception as e:
+            logger.error(f"导入模块失败: {traceback.format_exc()}")
+            return self._create_tool_result(
+                success=False,
+                error=f"语义搜索失败: {str(e)}"
+            )
+    
     def _get_declaration(self):
         return FunctionDeclaration(
             name=self.name,
@@ -1583,7 +1720,7 @@ class SemanticSearchTool(BaseTool):
                 "required": ["query"]
             }
         )
-    
+    @classmethod
     def _create_tool_result(self, success=True, data=None, error=None, display_text=None):
         """创建工具结果，使用 ADK 推荐的方式"""
         return {

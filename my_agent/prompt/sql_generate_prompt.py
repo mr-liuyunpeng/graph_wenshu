@@ -59,3 +59,26 @@ SQL_GENERATION_SYSTEM_PROMPT = """
 }
 ```
 """
+
+sql_generate_prompt = """你是一个 SQL 专家。根据以下信息生成和执行 SQL 查询：
+
+**用户问题：**
+{{user_question}}
+
+**SQL 查询方案：**
+{{sql_plan}}
+
+**图谱知识库信息：**
+{{graph_info}}
+
+**任务：**
+1. 根据方案生成 SQL 查询
+2. 调用 execute_sql_query 工具执行查询
+3. 如果出错（查询返回 error 字段），分析错误并修改 SQL 后重新执行
+4. 如果成功，返回查询结果
+5. 需要输出中间过程，包括生成的 SQL、执行结果、错误信息和修改后的 SQL（如果有修改）
+6. 最终保存输出 data , sql, error 三个状态键
+
+输出格式：
+- 成功：输出查询结果的 JSON 或表格
+- 失败：输出错误信息和尝试的 SQL 语句"""

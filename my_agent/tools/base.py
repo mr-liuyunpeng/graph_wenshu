@@ -6,8 +6,6 @@ Google ADK 工具基类
 - Google Gemini 模型 (需要 GOOGLE_API_KEY)
 - 第三方模型如通义千问 (通过 LiteLLM)
 
-安装: pip install google-adk litellm
-文档: https://google.github.io/adk-docs/
 """
 
 import os,sys
@@ -15,68 +13,28 @@ import asyncio
 from typing import Any, Dict, List, Optional, Callable, Union
 from dataclasses import dataclass, field
 from utility import logger
+from config.conf import setting
+from google.adk.agents import LlmAgent as ADKLlmAgent
+from google.adk.models import LiteLlm
+from google.adk.planners import PlanReActPlanner
+LITE_LLM_AVAILABLE = setting.LITE_LLM_AVAILABLE
 
-# 尝试导入 Google ADK
-try:
-    from google.adk.planners import PlanReActPlanner
-    from google.adk.agents import Agent as ADKAgent
-    from google.adk.agents import LlmAgent as ADKLlmAgent
-    from google.adk.agents import SequentialAgent as ADKSequentialAgent
-    from google.adk.tools import FunctionTool
-    from google.adk.tools import ToolContext
-    from google.genai import types
-    ADK_AVAILABLE = True
-except ImportError as e:
-    print(f"⚠️ Google ADK 未安装或导入失败: {e}")
-    print("   请运行: pip install google-adk")
-    ADK_AVAILABLE = False
-
-# 尝试导入 LiteLLM (用于第三方模型)
-LITE_LLM_AVAILABLE = True
-
-try:
-    from google.adk.models.lite_llm import LiteLlm
-    LITE_LLM_AVAILABLE = True
-except ImportError:
-    pass
-
-# 环境变量配置
-GOOGLE_API_KEY = os.environ.get("GOOGLE_API_KEY", "")
-GOOGLE_GENAI_USE_VERTEXAI = os.environ.get("GOOGLE_GENAI_USE_VERTEXAI", "FALSE")
-DEFAULT_MODEL = "gemini-2.0-flash"  # 默认 Google Gemini 模型
-
-# 第三方 LLM 配置（从 main.py 设置）
-_llm_config = {}
-
-def set_llm_config(config: dict):
-    """设置第三方 LLM 配置（如通义千问）"""
-    global _llm_config
-    _llm_config = config or {}
-
-def get_llm_config() -> dict:
-    """获取第三方 LLM 配置"""
-    return _llm_config
-
-def create_lite_llm_model():
+def create_lite_llm_model(config: dict):
     """
     创建 LiteLLM 模型实例（用于第三方模型如通义千问）
+    
+    使用函数属性实现单例模式，避免使用 global 关键字
     
     Returns:
         LiteLlm 实例，如果配置不完整则返回 None
     """
-    if not LITE_LLM_AVAILABLE or not LiteLlm:
-        return None
-    
-    config = get_llm_config()
-    if not config:
-        return None
-    
+    # 如果已经创建过实例，直接返回单例
+    if hasattr(create_lite_llm_model, '_instance') and create_lite_llm_model._instance is not None:
+        return create_lite_llm_model._instance
+
     model = config.get('model')
     base_url = config.get('base_url')
     api_key = config.get('api_key')
-    
-    if not model or not api_key:
-        return None
     
     try:
         # 对于 DashScope (通义千问)，需要特殊处理模型名
@@ -113,16 +71,17 @@ def create_lite_llm_model():
             llm_params["enable_thinking"] = False
             print(f"   ✅ DashScope 配置: enable_thinking=False")
         
-        # 创建并返回 LiteLlm 实例
+        # 创建并缓存单例 LiteLlm 实例到函数属性
         # 根据官方示例，LiteLlm 会直接使用这些参数
-        return LiteLlm(**llm_params)
+        instance = LiteLlm(**llm_params)
+        create_lite_llm_model._instance = instance
+        return instance
     except Exception as e:
         print(f"⚠️ 创建 LiteLLM 模型失败: {e}")
         import traceback
         traceback.print_exc()
         # 根据用户要求，遇到大模型报错时抛出异常
         raise RuntimeError(f"创建 LiteLLM 模型失败: {str(e)}") from e
-
 
 
 
@@ -646,9 +605,6 @@ def create_function_tool(
     )
     ```
     """
-    if not ADK_AVAILABLE:
-        print(f"⚠️ ADK 不可用，无法创建 FunctionTool '{name}'")
-        return None
     
     # 设置函数名称和文档（ADK 使用这些信息）
     func.__name__ = name
@@ -660,11 +616,11 @@ def create_function_tool(
 
 def create_adk_agent(
     name: str,
-    model: str = None,
+    llm_config: dict = {},
     instruction: str = "",
     tools: List[Any] = None,
-    tool_descriptions: Dict[str, str] = None,
-    use_lite_llm: bool = True,  # 默认尝试使用 LiteLLM（第三方模型）
+    output_key: str = "response",
+    *args, **kwargs
 ) -> Optional["ADKLlmAgent"]:
     """
     创建 ADK LlmAgent（支持 Google 模型和第三方模型如通义千问）
@@ -674,8 +630,7 @@ def create_adk_agent(
         model: 模型名称 (可选，会根据配置自动选择)
         instruction: 系统指令/提示词
         tools: 工具函数列表
-        tool_descriptions: 工具描述字典 {函数名: 描述}
-        use_lite_llm: 是否使用 LiteLLM（第三方模型），默认 True
+        output_key: LLM 响应中主要文本内容的键（默认为 "response"）
     
     Returns:
         ADKLlmAgent 实例
@@ -693,25 +648,13 @@ def create_adk_agent(
     )
     ```
     """
-    
-    if not ADK_AVAILABLE:
-        print(f"⚠️ ADK 不可用，无法创建 Agent '{name}'")
-        return None
-    
     # 确定使用哪个模型
     llm_model = None
-    using_lite_llm = True
-    
     # 优先尝试使用 LiteLLM（第三方模型如通义千问）
-    if use_lite_llm and LITE_LLM_AVAILABLE:
-        llm_model = create_lite_llm_model()
-        using_lite_llm = True
-        llm_config = get_llm_config()
-        logger.info(f"   🔧 使用 LiteLLM 模型: {llm_config.get('model', 'unknown')}")
-    
+    if LITE_LLM_AVAILABLE:
+        llm_model = create_lite_llm_model(llm_config)
+
     try:
-        # 转换工具为 ADK FunctionTool
-        adk_tools = tools
         
         # 创建 LlmAgent
         # 根据 ADK 文档，LlmAgent 构造函数参数：
@@ -719,14 +662,14 @@ def create_adk_agent(
         # - model: 模型名称或模型实例
         # - instruction: 系统指令
         # - tools: 工具列表（可选）
-        if using_lite_llm and llm_model:
+        if LITE_LLM_AVAILABLE and llm_model:
             # 使用 LiteLLM 模型实例
             agent = ADKLlmAgent(
                 name=name,
                 model=llm_model,  # 传递模型实例
                 instruction=instruction,
-                tools=adk_tools,
-                description="这是一个text2sql的agent，专门用于将自然语言转换为sql语句",
+                tools=tools,
+                output_key=output_key,
                 planner=PlanReActPlanner()
 
             )
@@ -734,11 +677,10 @@ def create_adk_agent(
             # 使用 Google Gemini 模型名称
             agent = ADKLlmAgent(
                 name=name,
-                model=model or DEFAULT_MODEL,  # 传递模型名称
+                model=llm_config.get("model", setting.DEFAULT_MODEL),  # 传递模型名称
                 instruction=instruction,
-                tools=adk_tools if adk_tools else None
+                tools=tools
             )
-        
         print(f"✅ ADK Agent '{name}' 创建成功")
         return agent
         
@@ -776,8 +718,6 @@ async def run_adk_agent(
     print(response)
     ```
     """
-    if not ADK_AVAILABLE:
-        return "ADK 不可用"
     
     if not agent:
         return "Agent 为空"
@@ -861,81 +801,6 @@ def run_adk_agent_sync(
         return asyncio.run(run_adk_agent(agent, message, user_id))
 
 
-def is_adk_available() -> bool:
-    """检查 ADK 是否可用"""
-    return ADK_AVAILABLE
-
-
-def is_adk_configured() -> bool:
-    """
-    检查 ADK 是否已配置
-    
-    根据 Google ADK 文档，支持三种方式:
-    1. Google API Key (GOOGLE_API_KEY) - AI Studio 模式
-    2. Vertex AI (GOOGLE_GENAI_USE_VERTEXAI=TRUE) - Vertex AI 模式
-    3. 第三方 LLM 配置 (通过 set_llm_config 设置) - LiteLLM 模式
-    """
-    if not ADK_AVAILABLE:
-        return False
-    
-    # 方式1: Google API Key (AI Studio 模式)
-    if GOOGLE_API_KEY:
-        return True
-    
-    # 方式2: Vertex AI 模式
-    if GOOGLE_GENAI_USE_VERTEXAI == "TRUE":
-        return True
-    
-    # 方式3: 第三方 LLM (通过 LiteLLM)
-    if LITE_LLM_AVAILABLE:
-        config = get_llm_config()
-        if config.get('api_key') and config.get('model'):
-            return True
-    
-    return False
-
-
-def get_adk_status() -> Dict[str, Any]:
-    """
-    获取 ADK 状态信息
-    
-    Returns:
-        状态字典
-    """
-    llm_config = get_llm_config()
-    lite_llm_configured = bool(
-        LITE_LLM_AVAILABLE and 
-        llm_config.get('api_key') and 
-        llm_config.get('model')
-    )
-    
-    # 当前使用的模型（根据 Google ADK 文档）
-    if lite_llm_configured:
-        current_model = llm_config.get('model', 'unknown')
-        model_source = "LiteLLM (第三方)"
-    elif GOOGLE_GENAI_USE_VERTEXAI == "TRUE":
-        current_model = DEFAULT_MODEL
-        model_source = "Vertex AI"
-    elif GOOGLE_API_KEY:
-        current_model = DEFAULT_MODEL
-        model_source = "Google AI Studio"
-    else:
-        current_model = "未配置"
-        model_source = "无"
-    
-    return {
-        "adk_available": ADK_AVAILABLE,
-        "google_api_key_configured": bool(GOOGLE_API_KEY),
-        "vertex_ai_configured": GOOGLE_GENAI_USE_VERTEXAI == "TRUE",
-        "lite_llm_available": LITE_LLM_AVAILABLE,
-        "lite_llm_configured": lite_llm_configured,
-        "current_model": current_model,
-        "model_source": model_source,
-        "default_model": DEFAULT_MODEL,
-        "ready": is_adk_configured()
-    }
-
-
 # ============================================================
 # 导出
 # ============================================================
@@ -955,22 +820,9 @@ __all__ = [
     'create_adk_agent',
     'run_adk_agent',
     'run_adk_agent_sync',
-    'is_adk_available',
-    'is_adk_configured',
-    'get_adk_status',
-    # ADK 状态
-    'ADK_AVAILABLE',
+    'create_lite_llm_model',
 ]
 
-# 如果 ADK 可用，也导出原生类
-if ADK_AVAILABLE:
-    __all__.extend([
-        'ADKAgent',
-        'ADKLlmAgent',
-        'ADKSequentialAgent',
-        'FunctionTool',
-        'ToolContext',
-    ])
 
 
 # ============================================================
