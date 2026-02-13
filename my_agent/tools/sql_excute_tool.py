@@ -44,7 +44,6 @@ def create_sql_executor_tool(db_connector: DatabaseConnector):
             # 方法2：在返回值中包含 SQL（备用方案）
             # LLM 会看到这个 SQL，但不会自动写入 session.state
             # 【重要】格式化 SQL 便于 LLM 提取和记录
-            formatted_response = f"SQL查询已执行:\n{sql}\n\n查询结果:\n{result}"
             
             response = {
                 "success": True,

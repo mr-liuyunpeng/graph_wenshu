@@ -10,9 +10,10 @@ import os
 import sys
 import traceback
 from typing import Any, Dict, Optional
+
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from google.adk.a2a.utils.agent_to_a2a import to_a2a
-from agents.sub_agents.sql_plan_agent import get_sql_plan_agent
+from agents.sub_agents.sql_plan_agent import getSqlPlanAgent
 from agents.sub_agents.sql_excute_agent import SQLExecutorAgent
 from utility import logger
 from prompt.plan_generate_prompt import generate_plan_prompt
@@ -32,6 +33,7 @@ class SQLGenerateSearchAgent:
     1. SQL 方案生成阶段
     2. SQL 执行和修复阶段
     """
+
     def __init__(
             self,
             db_connector: DatabaseConnector,
@@ -103,23 +105,23 @@ class SQLGenerateSearchAgent:
             logger.info(f"[RUN_START] ========== 开始执行查询处理流程 ==========")
             logger.info(f"[RUN_INPUT] 用户查询: {query}")
             logger.info(f"[RUN_CONFIG] 使用 LoopAgent: {self.use_loop_agent}")
-
             # 获取图谱语义搜索结果
             logger.info(f"[RUN_GRAPH_SEARCH] 开始获取图谱知识库信息")
             graph_data = {}
             try:
-                search_result = await SemanticSearchTool.run_semantic_search(
-                    {"query": query, "top_k": 5}
-                )
-                if isinstance(search_result, dict) and search_result.get("success"):
-                    graph_data = search_result.get("data", {})
-                    table_count = len(graph_data.get('tables', []))
-                    logger.info(f"[RUN_GRAPH_SEARCH_OK] 图谱搜索成功，找到 {table_count} 个表")
-                    logger.info(f"[RUN_GRAPH_DATA] 图谱数据内容: {str(graph_data)[:300]}")
+                # search_result = await SemanticSearchTool.run_semantic_search(
+                #     {"query": query, "top_k": 5}
+                # )
+                # if isinstance(search_result, dict) and search_result.get("success"):
+                #     graph_data = search_result.get("data", {})
+                #     table_count = len(graph_data.get('tables', []))
+                #     logger.info(f"[RUN_GRAPH_SEARCH_OK] 图谱搜索成功，找到 {table_count} 个表")
+                #     logger.info(f"[RUN_GRAPH_DATA] 图谱数据内容: {str(graph_data)[:300]}")
+                pass
             except Exception as e:
                 logger.warning(f"[RUN_GRAPH_SEARCH_FAIL] 图谱搜索失败: {e}")
                 graph_data = {}
-            
+
             # 准备初始会话状态
             # 说明：
             # - user_question: 用户问题（提供给 SQLPlanGenerator）
@@ -129,7 +131,7 @@ class SQLGenerateSearchAgent:
             logger.info(f"[RUN_STATE_INIT] 初始化会话状态")
             initial_state = {
                 "user_question": query,
-                "graph_info": graph_info or json.dumps(graph_data, ensure_ascii=False),
+                "graph_info": "",
                 "sql_plan": "",
                 "query_result": "",
                 "sql": "",
@@ -156,18 +158,18 @@ class SQLGenerateSearchAgent:
 
             logger.info(f"[RUN_AGENT_EXECUTE] 开始执行 LoopAgent")
             logger.info(f"[RUN_AGENT_FLOW] 执行流程: SQLPlanGenerator -> SQLExecutor")
-            
+
             async for event in runner.run_async(
-                user_id="user",
-                session_id=session.id,
-                new_message=types.Content(
-                    role="user",
-                    parts=[types.Part(text=query)]
-                )
+                    user_id="user",
+                    session_id=session.id,
+                    new_message=types.Content(
+                        role="user",
+                        parts=[types.Part(text=query)]
+                    )
             ):
                 event_count += 1
                 logger.info(f"[RUN_AGENT_EVENT] 事件 #{event_count}: {type(event).__name__}")
-                
+
                 # 处理工具调用错误
                 if hasattr(event, 'function_response') and event.function_response:
                     func_resp = event.function_response
@@ -194,11 +196,12 @@ class SQLGenerateSearchAgent:
 
                 # 处理内容响应
                 if hasattr(event, 'content') and event.content:
-                    logger.info(f"[RUN_AGENT_RESPONSE] 收到 LLM 响应")
-                    for part in event.content.parts:
-                        if hasattr(part, 'text') and part.text:
-                            logger.info(f"[RUN_AGENT_RESPONSE_TEXT] 响应内容: {part.text[:200]}")
-                        print("=" * 40)
+                    logger.info(f"[RUN_AGENT_RESPONSE] 收到 LLM 响应{event}")
+                    # for part in event.content.parts:
+                    #     if hasattr(part, 'text') and part.text:
+                    #         logger.info(f"[RUN_AGENT_RESPONSE_TEXT] 响应内容: {part.text}")
+                    #         pass
+                    #     print("=" * 40)
 
             logger.info(f"[RUN_AGENT_FINISHED] LoopAgent 执行完成，共处理 {event_count} 个事件")
 
@@ -210,7 +213,7 @@ class SQLGenerateSearchAgent:
                 session_id=session.id
             )
             final_state = final_session.state if final_session else {}
-            
+
             # 【关键修复】检查 SQLExecutorAgent 是否在执行过程中保存了 SQL
             # 如果 final_state 中没有 sql，但 session 中有，则同步
             logger.info(f"[RUN_STATE_SYNC] 检查是否需要同步 SQL 状态")
@@ -222,20 +225,20 @@ class SQLGenerateSearchAgent:
                 else:
                     logger.warning(f"[RUN_STATE_SYNC_FAIL] 当前会话中也没有 SQL")
             logger.info(f"[RUN_STATE_FINAL] 最终会话状态: {final_state}")
-            
+
             # 如果是 LoopAgent，组装 SQL 方案和查询结果
             if self.use_loop_agent:
                 logger.info(f"[RUN_STATE_EXTRACT] 从最终状态提取字段")
-                
+
                 sql_plan: str = final_state.get("sql_plan", "")
                 query_result = final_state.get("query_result", "")
                 sql = final_state.get("sql", "")
 
                 if sql_plan:
-                    logger.info(f"[RUN_STATE_SQL_PLAN_CONTENT] 内容: {sql_plan[:300]}")
+                    logger.info(f"[RUN_STATE_SQL_PLAN_CONTENT] 内容: {sql_plan}")
                 else:
                     logger.warning(f"[RUN_STATE_SQL_PLAN_EMPTY] SQL 方案为空")
-                
+
                 if sql:
                     logger.info(f"[RUN_STATE_SQL_CONTENT] 内容: {sql[:300]}")
                 else:
@@ -252,9 +255,9 @@ class SQLGenerateSearchAgent:
                         logger.warning(f"[RUN_STATE_TOOL_ERROR] - {error}")
                 else:
                     logger.info(f"[RUN_STATE_NO_ERRORS] 没有工具错误")
-                
+
                 logger.info(f"[RUN_END] ========== 查询处理流程完成 ==========")
-                
+
                 return query_result if query_result else "查询未返回结果"
         except Exception as e:
             error_msg = f"运行错误: {str(e)}"
@@ -284,15 +287,16 @@ class SQLGenerateSearchAgent:
 
         return to_a2a(self._adk_agent, port=port)
 
+
 # ============================================================
 # SQL 查询处理 LoopAgent
 # ============================================================
 
 def create_sql_query_loop_agent(
-    name: str,
-    db_connector: DatabaseConnector,
-    neo4j_connector: Neo4jConnector,
-    llm_config: Optional[Dict[str, Any]] = None
+        name: str,
+        db_connector: DatabaseConnector,
+        neo4j_connector: Neo4jConnector,
+        llm_config: Optional[Dict[str, Any]] = None
 ) -> Optional[LoopAgent]:
     """
     创建 SQL 查询处理 LoopAgent
@@ -310,7 +314,7 @@ def create_sql_query_loop_agent(
     Returns:
         LoopAgent 实例或 None
     """
-    
+
     try:
         logger.info(f"[LOOP_AGENT_CREATE] 开始创建 SQL 查询 LoopAgent '{name}'")
         # 阶段1：SQL 方案生成智能体
@@ -319,46 +323,46 @@ def create_sql_query_loop_agent(
         logger.info(f"[LOOP_AGENT_STAGE1_CONFIG] - 名称: SQLPlanGenerator")
         logger.info(f"[LOOP_AGENT_STAGE1_CONFIG] - 工具数: 0 (仅生成方案)")
         logger.info(f"[LOOP_AGENT_STAGE1_CONFIG] - 输出键: sql_plan")
-
-        sql_plan_generator = get_sql_plan_agent(llm_config)
+        semantic_search_tool = SemanticSearchTool()
+        sql_plan_generator = getSqlPlanAgent(llm_config=llm_config, tools=[semantic_search_tool])
         if not sql_plan_generator:
             logger.error(f"[LOOP_AGENT_STAGE1_FAIL] SQL 方案生成智能体创建失败")
             return None
-        
+
         logger.info(f"[LOOP_AGENT_STAGE1_OK] SQLPlanGenerator 创建成功")
-        
+
         # 阶段2：SQL 执行智能体
         logger.info(f"[LOOP_AGENT_STAGE2] 创建 SQLExecutor 阶段")
         logger.info(f"[LOOP_AGENT_STAGE2_CONFIG] - 名称: SQLExecutor")
         logger.info(f"[LOOP_AGENT_STAGE2_CONFIG] - 工具数: 1 (execute_sql_query)")
         logger.info(f"[LOOP_AGENT_STAGE2_CONFIG] - 输出键: query_result")
-        
+
         sql_executor = SQLExecutorAgent(
             name="SQLExecutor",
             db_connector=db_connector,
             neo4j_connector=neo4j_connector,
             llm_config=llm_config
         )
-        
+
         logger.info(f"[LOOP_AGENT_STAGE2_OK] SQLExecutor 创建成功")
-        
+
         # 创建 LoopAgent：在方案和执行之间循环
         # 如果执行失败可以重新调整方案
         logger.info(f"[LOOP_AGENT_COMBINE] 组合两个阶段成 LoopAgent")
         logger.info(f"[LOOP_AGENT_COMBINE_CONFIG] - Sub-agents: [SQLPlanGenerator, SQLExecutor]")
         logger.info(f"[LOOP_AGENT_COMBINE_CONFIG] - Max iterations: 1")
         logger.info(f"[LOOP_AGENT_COMBINE_CONFIG] - 执行流程: SQLPlanGenerator -> SQLExecutor")
-        
+
         loop_agent = LoopAgent(
             name=name,
             sub_agents=[sql_plan_generator, sql_executor],
-            max_iterations=1  # 只执行1次循环：sql_plan_generator → SQLExecutor
+            max_iterations=2  # 只执行2次循环：sql_plan_generator → SQLExecutor
         )
-        
+
         logger.info(f"[LOOP_AGENT_CREATE_OK] SQL 查询 LoopAgent '{name}' 创建成功")
         logger.info(f"[LOOP_AGENT_READY] LoopAgent 已准备就绪，等待执行")
         return loop_agent
-        
+
     except Exception as e:
         logger.error(f"[LOOP_AGENT_CREATE_FAIL] 创建 SQL 查询 LoopAgent 失败: {e}")
         import traceback
@@ -374,7 +378,7 @@ async def main():
     db_connector.connect()  # 确保连接成功
     from tools.neo4j_tool import Neo4jConnector
     neo4j_connector = Neo4jConnector()
-    
+
     model = setting.DEFAULT_MODEL
     base_url = setting.LLM_BASE_URL
     api_key = setting.DEFAULT_LLM_API_KEY
@@ -394,8 +398,5 @@ async def main():
     result = await agent.run("销售部门的员工有多少人？")
 
 
-
 if __name__ == "__main__":
-    # success = debug_generate_plan_agent()
-    # sys.exit(0 if success else 1)
     asyncio.run(main())

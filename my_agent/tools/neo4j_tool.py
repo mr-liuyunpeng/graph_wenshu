@@ -1437,10 +1437,10 @@ class SemanticSearchTool(BaseTool):
             import asyncio
             import sys
             import os
-            
+
             # 添加项目路径以导入必要的模块
             sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-            
+
             query = args.get("query")
             top_k = args.get("top_k", 3)
             self.neo4j = Neo4jConnector()
@@ -1450,20 +1450,20 @@ class SemanticSearchTool(BaseTool):
                     success=False,
                     error="缺少查询问题参数"
                 )
-            
+
             # 导入必要的模块
             from tools.embedding_tool import EmbeddingService
             from config.conf import setting
-            
-            
-            
+
+
+
             # 创建 embedding 服务
             embedding_config = {
                 "base_url": DEFAULT_EMBEDDING_BASE_URL,
                 "model": DEFAULT_EMBEDDING_MODEL,
             }
             embedding_service = EmbeddingService(embedding_config)
-            
+
             # 将用户问题向量化
             try:
                 # 尝试直接运行异步函数
@@ -1475,7 +1475,7 @@ class SemanticSearchTool(BaseTool):
                 with concurrent.futures.ThreadPoolExecutor() as executor:
                     future = executor.submit(asyncio.run, embedding_service.embed_text(query))
                     embedding = future.result()
-            
+
             # 在 Neo4j 中搜索：前几个表及一跳关联的表、字段及所属表和一跳关联的表、值及关联的字段表及一跳关联的表
             results = self.neo4j.semantic_search_all_with_related(
                 embedding, "all", top_k=top_k
@@ -1484,7 +1484,7 @@ class SemanticSearchTool(BaseTool):
             tables = results.get("tables", [])
             columns = results.get("columns", [])
             text_values = results.get("text_values", [])
-            
+
             # 如果没有任何匹配结果，返回警告而不是错误
             if not tables and not columns and not text_values:
                 return self._create_tool_result(
@@ -1496,7 +1496,7 @@ class SemanticSearchTool(BaseTool):
                         "text_values": []
                     }
                 )
-            
+
 
             print(f"[DEBUG] semantic_search 结果:")
             print(f"  ========== 表匹配结果 ({len(tables)} 个) ==========")
@@ -1515,7 +1515,7 @@ class SemanticSearchTool(BaseTool):
                         logger.info(f"          - {rel_name} (关系: {rel_type})")
                 else:
                     logger.info(f"       [LINK] 一跳关联表: 无")
-            
+
             print(f"\n  ========== 字段匹配结果 ({len(columns)} 个) ==========")
             for i, c in enumerate(columns, 1):
                 table_name = c.get('table_name', 'unknown')
@@ -1528,7 +1528,7 @@ class SemanticSearchTool(BaseTool):
                 logger.info(f"       字段描述: {column_desc[:60] if column_desc else '无描述'}")
                 logger.info(f"       所属表: {table_name}")
                 logger.info(f"       表描述: {table_desc[:60] if table_desc else '无描述'}")
-            
+
             print(f"\n  ========== 值匹配结果 ({len(text_values)} 个) ==========")
             for i, v in enumerate(text_values, 1):
                 value = v.get('value', 'unknown')
@@ -1542,13 +1542,23 @@ class SemanticSearchTool(BaseTool):
                 logger.info(f"       所属表: {table_name}")
                 logger.info(f"       表描述: {table_desc[:60] if table_desc else '无描述'}")
 
+            data = {
+                "tables": tables,
+                "columns": columns,
+                "text_values": text_values,
+            }
+            if tool_context and hasattr(tool_context, 'session') and tool_context.session:
+                if hasattr(tool_context.session, 'state'):
+                    tool_context.session.state["graph_info"] = data
+                    logger.info(f"[TOOL_STATE_SAVE_OK] SQL 已成功保存到 session.state['sql']")
+                else:
+                    logger.warning(f"[TOOL_STATE_SAVE_FAIL] tool_context.session 没有 state 属性")
+            else:
+                logger.warning(f"[TOOL_STATE_SAVE_FAIL] tool_context.session 不可用，使用返回值作为备用")
+
             return self._create_tool_result(
                 success=True,
-                data={
-                    "tables": tables,
-                    "columns": columns,
-                    "text_values": text_values,
-                },
+                data=data,
                 display_text=f"语义搜索完成，找到 {len(tables)} 个表、{len(columns)} 个字段、{len(text_values)} 个值"
             )
         except ImportError as e:
