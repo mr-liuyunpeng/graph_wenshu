@@ -3,8 +3,6 @@ import os
 import sys
 from typing import Any, AsyncGenerator, Dict, Optional
 
-from schema.data_model import QueryPlanResult
-
 sys.path.append(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 from typing_extensions import override
@@ -20,6 +18,7 @@ from tools.database_tool import DatabaseConnector
 from tools.neo4j_tool import Neo4jConnector
 from tools.sql_excute_tool import create_sql_executor_tool
 from utility import logger
+
 
 # ============================================================
 # 自定义 SQL 执行智能体
@@ -98,7 +97,6 @@ class SQLExecutorAgent(BaseAgent):
         logger.info(f"[SQL_EXECUTOR_INPUT] - user_question: {user_question}")
         logger.info(f"[SQL_EXECUTOR_INPUT] - graph_info: {str(graph_info)}")
         logger.info(f"[SQL_EXECUTOR_INPUT] - sql_plan: {sql_plan}")
-
         logger.info(f"[SQL_EXECUTOR_LLM_CALL] 调用 LLM 生成 SQL 并执行")
         event_count = 0
         async for event in self.llm_agent.run_async(ctx):
@@ -108,10 +106,11 @@ class SQLExecutorAgent(BaseAgent):
             for part in event.content.parts:
                 if part.function_call:
                     event.actions.state_delta = part.function_call.args
-                    # logger.info(f"[SQL_EXECUTOR_LLM_RESPONSE] LLM 响应文本: {part}")
+                    logger.info(f"[SQL_EXECUTOR_LLM_RESPONSE] LLM 响应文本: {part}")
                 if part.function_response and part.function_response.name == "execute_sql_query":
                     if not part.function_response.response.get("error"):
                         event.actions.escalate = True
+                        event.actions.state_delta = {"database_data": part.function_response.response.get("data")}
                     else:
                         event.actions.state_delta = {"error": part.function_response.response.get("error")}
             yield event

@@ -10,8 +10,10 @@ import os
 import sys
 import traceback
 from typing import Any, Dict, Optional
-
+from google.adk.agents import SequentialAgent
+from google.adk.agents.run_config import StreamingMode
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from agents.sub_agents.plot_agent import getPlotAgent
 from google.adk.a2a.utils.agent_to_a2a import to_a2a
 from agents.sub_agents.sql_plan_agent import getSqlPlanAgent
 from agents.sub_agents.sql_excute_agent import SQLExecutorAgent
@@ -22,7 +24,7 @@ from tools.base import create_adk_agent
 from tools.database_tool import DatabaseConnector
 from tools.neo4j_tool import Neo4jConnector, SemanticSearchTool
 from config.conf import setting
-from google.adk.agents import LoopAgent
+from google.adk.agents import LoopAgent, SequentialAgent, RunConfig
 
 
 class SQLGenerateSearchAgent:
@@ -56,7 +58,7 @@ class SQLGenerateSearchAgent:
         self.llm_config = llm_config
         self.use_loop_agent = use_loop_agent
         self._adk_agent = None
-        self._loop_agent = None
+
 
         # 初始化 ADK Agent
         self._init_adk_agent()
@@ -71,9 +73,12 @@ class SQLGenerateSearchAgent:
                 neo4j_connector=self.neo4j_connector,
                 llm_config=self.llm_config
             )
-            if self._loop_agent:
+            self.plot_agent = getPlotAgent(self.llm_config)
+            sequential_agent = SequentialAgent(name="sequential_agent", sub_agents=[self._loop_agent, self.plot_agent])
+
+            if self._loop_agent and self.plot_agent:
                 logger.info("[OK] SQL 查询 LoopAgent 初始化成功")
-                self._adk_agent = self._loop_agent
+                self._adk_agent = sequential_agent
             else:
                 logger.warning("[WARN] LoopAgent 创建失败")
         except Exception as e:
@@ -81,13 +86,12 @@ class SQLGenerateSearchAgent:
             traceback.print_exc()
             self._adk_agent = None
 
-    async def run(self, query: str, graph_info: Optional[str] = None) -> str:
+    async def run(self, query: str) -> str:
         """
         运行查询计划生成智能体
         
         Args:
             query: 用户查询描述
-            graph_info: 图谱知识库信息（可选）
         
         Returns:
             智能体响应（包含 SQL 方案和查询结果）
@@ -135,7 +139,10 @@ class SQLGenerateSearchAgent:
                 "sql_plan": "",
                 "query_result": "",
                 "sql": "",
-                "error": ""
+                "error": "",
+                "plot_metadata": "",
+                "database_data": "",
+                "plot_data": ""
             }
             logger.info(f"[RUN_STATE_INIT_OK] 会话状态初始化完成，包含 {len(initial_state)} 个字段")
 
@@ -159,16 +166,50 @@ class SQLGenerateSearchAgent:
             logger.info(f"[RUN_AGENT_EXECUTE] 开始执行 LoopAgent")
             logger.info(f"[RUN_AGENT_FLOW] 执行流程: SQLPlanGenerator -> SQLExecutor")
 
+            # from google.adk.agents.run_config import RunConfig, StreamingMode
+            # from google.genai import types
+            #
+            # # Native audio models require AUDIO response modality with audio transcription
+            # response_modalities = ["AUDIO"]
+            # run_config = RunConfig(
+            #     streaming_mode=StreamingMode.BIDI,
+            #     response_modalities=response_modalities,
+            #     input_audio_transcription=types.AudioTranscriptionConfig(),
+            #     output_audio_transcription=types.AudioTranscriptionConfig(),
+            #     session_resumption=types.SessionResumptionConfig()
+            # )
+            #
+            # from google.adk.agents.live_request_queue import LiveRequestQueue
+            # live_request_queue = LiveRequestQueue()
+            #
+            # from google.genai import types
+            #
+            # # Send text content
+            # content = types.Content(parts=[types.Part(text=query)])
+            # live_request_queue.send_content(content)
+            #
+            # async for event in runner.run_live(
+            #         user_id="user",
+            #         session_id=session.id,
+            #         live_request_queue=live_request_queue,
+            #         run_config=run_config
+            # ):
+            #     event_json = event.model_dump_json(exclude_none=True, by_alias=True)
+            #     logger.info(event_json)
+            run_config = RunConfig()
+            run_config.streaming_mode = StreamingMode.SSE
+
             async for event in runner.run_async(
                     user_id="user",
                     session_id=session.id,
                     new_message=types.Content(
                         role="user",
                         parts=[types.Part(text=query)]
-                    )
+                    ),
+                    run_config=run_config
             ):
                 event_count += 1
-                logger.info(f"[RUN_AGENT_EVENT] 事件 #{event_count}: {type(event).__name__}")
+                # logger.info(f"[RUN_AGENT_EVENT] 事件 #{event_count}: {type(event).__name__}")
 
                 # 处理工具调用错误
                 if hasattr(event, 'function_response') and event.function_response:
@@ -195,8 +236,8 @@ class SQLGenerateSearchAgent:
                             logger.warning(f"[RUN_TOOL_RESPONSE_PARSE_FAIL] 解析工具响应时出错: {traceback.format_exc()}")
 
                 # 处理内容响应
-                if hasattr(event, 'content') and event.content:
-                    logger.info(f"[RUN_AGENT_RESPONSE] 收到 LLM 响应{event}")
+                # if hasattr(event, 'content') and event.content:
+                #     logger.info(f"[RUN_AGENT_RESPONSE] 收到 LLM 响应{event}")
                     # for part in event.content.parts:
                     #     if hasattr(part, 'text') and part.text:
                     #         logger.info(f"[RUN_AGENT_RESPONSE_TEXT] 响应内容: {part.text}")
@@ -297,7 +338,7 @@ def create_sql_query_loop_agent(
         db_connector: DatabaseConnector,
         neo4j_connector: Neo4jConnector,
         llm_config: Optional[Dict[str, Any]] = None
-) -> Optional[LoopAgent]:
+) -> Optional[SequentialAgent | LoopAgent]:
     """
     创建 SQL 查询处理 LoopAgent
     
@@ -321,7 +362,7 @@ def create_sql_query_loop_agent(
         # 根据用户问题和图谱知识生成 SQL 查询方案
         logger.info(f"[LOOP_AGENT_STAGE1] 创建 SQLPlanGenerator 阶段")
         logger.info(f"[LOOP_AGENT_STAGE1_CONFIG] - 名称: SQLPlanGenerator")
-        logger.info(f"[LOOP_AGENT_STAGE1_CONFIG] - 工具数: 0 (仅生成方案)")
+        logger.info(f"[LOOP_AGENT_STAGE1_CONFIG] - 工具数: 1 (仅生成方案)")
         logger.info(f"[LOOP_AGENT_STAGE1_CONFIG] - 输出键: sql_plan")
         semantic_search_tool = SemanticSearchTool()
         sql_plan_generator = getSqlPlanAgent(llm_config=llm_config, tools=[semantic_search_tool])
@@ -353,10 +394,11 @@ def create_sql_query_loop_agent(
         logger.info(f"[LOOP_AGENT_COMBINE_CONFIG] - Max iterations: 1")
         logger.info(f"[LOOP_AGENT_COMBINE_CONFIG] - 执行流程: SQLPlanGenerator -> SQLExecutor")
 
+        # LoopAgent  SequentialAgent
         loop_agent = LoopAgent(
             name=name,
             sub_agents=[sql_plan_generator, sql_executor],
-            max_iterations=2  # 只执行2次循环：sql_plan_generator → SQLExecutor
+            # max_iterations=2  # 只执行2次循环：sql_plan_generator → SQLExecutor
         )
 
         logger.info(f"[LOOP_AGENT_CREATE_OK] SQL 查询 LoopAgent '{name}' 创建成功")

@@ -59,7 +59,7 @@ def create_lite_llm_model(config: dict):
         # - api_key: API 密钥
         # - enable_thinking: 是否启用思考模式（DashScope 需要设为 False）
         llm_params = {
-            "model": lite_model,
+            "model": lite_model
         }
 
         # 添加 api_base
@@ -75,7 +75,6 @@ def create_lite_llm_model(config: dict):
         if is_dashscope:
             llm_params["enable_thinking"] = False
             print(f"   ✅ DashScope 配置: enable_thinking=False")
-
         # 创建并缓存单例 LiteLlm 实例到函数属性
         # 根据官方示例，LiteLlm 会直接使用这些参数
         instance = LiteLlm(**llm_params)

@@ -39,8 +39,8 @@ def create_sql_executor_tool(db_connector: DatabaseConnector):
             # 执行 SQL 查询
             logger.info(f"[TOOL_DB_EXECUTE] 在数据库中执行 SQL")
             result = db_connector.execute_query(sql)
-            logger.info(f"[TOOL_EXECUTE_SUCCESS] 查询成功，返回 {result} 行数据")
-            
+            logger.info(f"[TOOL_EXECUTE_SUCCESS] 查询成功，返回 {result}")
+            tool_context.session.state["database_data"] = result
             # 方法2：在返回值中包含 SQL（备用方案）
             # LLM 会看到这个 SQL，但不会自动写入 session.state
             # 【重要】格式化 SQL 便于 LLM 提取和记录

@@ -172,3 +172,10 @@ class QueryPlanExecutionResult:
 class QueryPlanResult(BaseModel):
     """查询计划结果"""
     sql_plan: str = Field(description="sql_plan的最终结果")
+
+
+class PlotMetadata(BaseModel):
+    chart_type: str
+    x_axis: str
+    y_axis: str
+    group_axis: str

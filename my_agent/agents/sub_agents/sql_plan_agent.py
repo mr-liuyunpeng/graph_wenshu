@@ -1,6 +1,5 @@
 # -*- coding: utf-8 -*-
 from typing import Optional, List, Any, AsyncGenerator
-
 from google.adk.agents.base_agent import BaseAgentState
 from google.adk.events import Event
 from google.adk.planners import PlanReActPlanner
@@ -27,7 +26,10 @@ class SqlPlanAgentConfig(BaseModel):
     planner: Optional[Any] = None
 
 
-class SqlPlanAgent(LlmAgent):
+from google.adk.agents import Agent
+
+
+class SqlPlanAgent(Agent):
     """
     SQL 方案生成智能体
     """
@@ -56,7 +58,7 @@ class SqlPlanAgent(LlmAgent):
                     yield event
 
             ctx.set_agent_state(self.name, end_of_agent=True)
-            logger.info(f"[SQL_PLAN_AGENT_END3] {self._create_agent_state_event(ctx)}")
+            # logger.info(f"[SQL_PLAN_AGENT_END3] {self._create_agent_state_event(ctx)}")
             yield self._create_agent_state_event(ctx)
             return
 
@@ -128,7 +130,7 @@ class SqlPlanAgent(LlmAgent):
             )
             return
         if event.get_function_responses():
-            neo4j_content = event.get_function_responses()[0].to_json_dict().get("response", {}).get("data","")
+            neo4j_content = event.get_function_responses()[0].to_json_dict().get("response", {}).get("data", "")
             if neo4j_content:
                 event.actions.state_delta["graph_info"] = neo4j_content
 
