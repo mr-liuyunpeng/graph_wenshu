@@ -13,14 +13,11 @@ from google.adk.agents import Agent
 from google.adk.agents import InvocationContext
 from google.adk.agents.base_agent import BaseAgentState
 from google.adk.events import Event
-from google.adk.planners import PlanReActPlanner
 from google.adk.utils.context_utils import Aclosing
 from pydantic import BaseModel
 from typing_extensions import override
 
-from core.plan_re_planner import PlanRePlanner
 from prompt.plot_metadata_prompt import plot_metadata_prompt
-from schema.data_model import PlotMetadata
 from tools.base import create_lite_llm_model
 from tools.plot_data_transform_tool import _transform_data
 from utility import logger
