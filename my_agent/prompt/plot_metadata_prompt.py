@@ -16,7 +16,7 @@ plot_metadata_prompt = """
 3. SQL查询的数据库数据：database_data
 
 你的任务是：
-根据 question、sql、database_data，按照“逐步推理（Chain-of-Thought）”方式进行图表构建思考，并输出最终图表的设计结果。
+根据 question、sql、database_data，按照“逐步推理（Chain-of-Thought）”方式进行图表构建思考，请一步步思考，并输出最终图表的设计结果。
 
 ---
 
@@ -39,7 +39,7 @@ plot_metadata_prompt = """
 - 多维度对比 database_data包括（如 品牌 × 省份）两个维度字段，一个指标字段（例如：手机销量） → 簇状柱状图（必须配置 group_axis 可以是品牌或者省份）  
 - 结果是明细（无可视化需求）或者存在多个指标字段，不好绘制图表 → 表格  
 
-### Step 4：从 SQL 提取 x/y/group 轴字段以下json格式输出。
+### Step 4：从 SQL 提取 x/y/group 轴字段以下markdown格式的json格式输出。
 按照以下规则：
 - chart_type：通常为图表类型
 - x_axis：通常为维度字段（品牌、日期等）

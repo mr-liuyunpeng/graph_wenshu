@@ -128,7 +128,6 @@ class PlotAgent(Agent):
                 # Do not attempt to parse it as JSON.
                 if not result.strip():
                     return
-                logger.info(result)
                 result = self.output_schema.model_validate_json(result).model_dump(
                     exclude_none=True
                 )
