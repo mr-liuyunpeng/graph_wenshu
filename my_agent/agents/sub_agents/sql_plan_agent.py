@@ -67,7 +67,7 @@ class SqlPlanAgent(Agent):
             async for event in agen:
                 logger.info(f"[SQL_PLAN_AGENT_END4] {event}")
                 self.__maybe_save_output_to_state(event)
-                self.__save_neo4j_content(event)
+                self.__save_neo4j_content(event, ctx)
                 yield event
                 if ctx.should_pause_invocation(event):
                     # Do not pause immediately, wait until the long running tool call is
@@ -121,7 +121,7 @@ class SqlPlanAgent(Agent):
                 )
             event.actions.state_delta[self.output_key] = result
 
-    def __save_neo4j_content(self, event: Event):
+    def __save_neo4j_content(self, event: Event, ctx: InvocationContext):
         if event.author != self.name:
             logger.debug(
                 'Skipping output save for agent %s: event authored by %s',
@@ -132,7 +132,17 @@ class SqlPlanAgent(Agent):
         if event.get_function_responses():
             neo4j_content = event.get_function_responses()[0].to_json_dict().get("response", {}).get("data", "")
             if neo4j_content:
-                event.actions.state_delta["graph_info"] = neo4j_content
+                # 累积合并：多次搜索的结果合并到 graph_info，避免覆盖
+                existing = ctx.session.state.get("graph_info", {}) if ctx and ctx.session else {}
+                if isinstance(existing, dict) and isinstance(neo4j_content, dict):
+                    merged = {
+                        "tables": (existing.get("tables", []) or []) + (neo4j_content.get("tables", []) or []),
+                        "columns": (existing.get("columns", []) or []) + (neo4j_content.get("columns", []) or []),
+                        "text_values": (existing.get("text_values", []) or []) + (neo4j_content.get("text_values", []) or []),
+                    }
+                    event.actions.state_delta["graph_info"] = merged
+                else:
+                    event.actions.state_delta["graph_info"] = neo4j_content
 
 
 def getSqlPlanAgent(llm_config, tools):

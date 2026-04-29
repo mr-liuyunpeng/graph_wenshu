@@ -1418,12 +1418,26 @@ class QueryGraphTool(BaseTool):
 
 
 class SemanticSearchTool(BaseTool):
-    """语义向量搜索工具"""
+    """语义向量搜索工具（支持按类型定向搜索）"""
     
     def __init__(self):
         super().__init__(
             name="semantic_search",
-            description="在知识图谱中语义搜索相关的表、字段和值。检索逻辑：1. 将用户问题向量化 2. 在 Neo4j 中匹配出前几个：表以及一跳关联的表、字段以及所属表和一跳关联的表、值以及关联的字段、表及一跳关联的表。如果知识图谱为空，请先执行 learn 命令学习数据库结构。",
+            description="""
+在知识图谱中语义搜索相关的表、字段和值。
+- 输入查询文本，自动向量化后在 Neo4j 向量索引中搜索匹配的实体。
+- 每种匹配结果会包含一跳关联信息（关联表、所属表等）。
+- 支持定向搜索特定类型的实体，以便在初次搜索结果不足时进行补充检索。
+
+参数说明：
+- query: 搜索查询文本（必填）
+- search_type: 搜索类型，可选 'all'(默认), 'table', 'column', 'value'
+  - 'table': 仅搜索表和一跳关联表
+  - 'column': 搜索字段及其所属表和一跳关联表
+  - 'value': 搜索文本值和关联字段、表及一跳关联表
+  - 'all': 同时搜索以上所有类型
+- top_k: 每种类型返回的最大数量（默认3，可调整范围1-10）
+            """.strip(),
         )
         
     
@@ -1443,6 +1457,10 @@ class SemanticSearchTool(BaseTool):
 
             query = args.get("query")
             top_k = args.get("top_k", 3)
+            search_type = args.get("search_type", "all")
+            # 验证 search_type 参数
+            if search_type not in ("all", "table", "column", "value"):
+                search_type = "all"
             self.neo4j = Neo4jConnector()
             self.neo4j.connect()
             if not query:
@@ -1474,9 +1492,9 @@ class SemanticSearchTool(BaseTool):
                     future = executor.submit(asyncio.run, embedding_service.embed_text(query))
                     embedding = future.result()
 
-            # 在 Neo4j 中搜索：前几个表及一跳关联的表、字段及所属表和一跳关联的表、值及关联的字段表及一跳关联的表
+            # 在 Neo4j 中搜索：支持按 search_type 定向搜索
             results = self.neo4j.semantic_search_all_with_related(
-                embedding, "all", top_k=top_k
+                embedding, search_type, top_k=top_k
             )
             self.neo4j.disconnect()
             tables = results.get("tables", [])
@@ -1554,10 +1572,36 @@ class SemanticSearchTool(BaseTool):
             else:
                 logger.warning(f"[TOOL_STATE_SAVE_FAIL] tool_context.session 不可用，使用返回值作为备用")
 
+            # 构建包含字段类型的 display_text，帮助 LLM 理解结果
+            display_parts = []
+            if tables:
+                table_names = [t.get("table_name", "?") for t in tables]
+                display_parts.append(f"表({len(tables)}): {', '.join(table_names)}")
+            if columns:
+                col_details = []
+                for c in columns:
+                    cn = c.get("column_name", "?")
+                    ct = c.get("column_type", "unknown")
+                    tn = c.get("table_name", "?")
+                    cd = c.get("column_description", "")
+                    type_str = f"({ct})" if ct != "unknown" else ""
+                    desc_str = f" - {cd[:40]}" if cd else ""
+                    col_details.append(f"{tn}.{cn} {type_str}{desc_str}")
+                display_parts.append(f"字段({len(columns)}): {'; '.join(col_details)}")
+            if text_values:
+                val_details = []
+                for v in text_values:
+                    tv = v.get("value", "?")
+                    cn = v.get("column_name", "?")
+                    tn = v.get("table_name", "?")
+                    val_details.append(f"{tn}.{cn}='{tv}'")
+                display_parts.append(f"值({len(text_values)}): {'; '.join(val_details)}")
+            display_text = "语义搜索完成。\n" + "\n".join(display_parts) if display_parts else f"语义搜索完成，找到 {len(tables)} 个表、{len(columns)} 个字段、{len(text_values)} 个值"
+
             return self._create_tool_result(
                 success=True,
                 data=data,
-                display_text=f"语义搜索完成，找到 {len(tables)} 个表、{len(columns)} 个字段、{len(text_values)} 个值"
+                display_text=display_text
             )
         except ImportError as e:
             logger.error(f"导入模块失败: {traceback.format_exc()}")
@@ -1581,11 +1625,16 @@ class SemanticSearchTool(BaseTool):
                 "properties": {
                     "query": {
                         "type": "string",
-                        "description": "用户查询问题",
+                        "description": "搜索查询文本，应包含与用户问题相关的关键词和语义描述",
+                    },
+                    "search_type": {
+                        "type": "string",
+                        "description": "搜索类型：'all'(默认综合搜索), 'table'(仅搜索表), 'column'(仅搜索字段), 'value'(仅搜索文本值)。当需要定向补充特定类型的信息时使用。",
+                        "enum": ["all", "table", "column", "value"],
                     },
                     "top_k": {
                         "type": "integer",
-                        "description": "每种类型返回的数量（默认3）",
+                        "description": "每种类型返回的最大数量（默认3，建议范围1-10）",
                     },
                 },
                 "required": ["query"]

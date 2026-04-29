@@ -56,9 +56,10 @@ class Settings(BaseSettings):
     # ===LLM===
     LLM_BASE_URL: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
     DEFAULT_MODEL: str = "qwen3-32b"
-    DEFAULT_LLM_API_KEY: str = "sk-67ae92ff301b4047a787554f6f443fad"
+    DEFAULT_LLM_API_KEY: str = "sk-d4ef04011aea4e4faadf7fa18f258694"
     DEFAULT_LLM_TEMPERATURE: float = 0.7
     DEFAULT_LLM_MAX_TOKENS: int = 1024
+    EXTRA_BODY: dict = {}
 
     # ===neo4j===
     DEFAULT_NEO4J_URI: str = "bolt://192.168.85.138:7687"
@@ -93,21 +94,21 @@ class Settings(BaseSettings):
     LOG_NAME: str = "retrieval"
     LOG_PATH: str = "logs"
 
-    # ============数据库================
-    type: str = "sqlite"
-    username: str = ""
-    password: str = ""
-    host: str = ""
-    port: str = "0"
-    database: str = "E:/cursor_s/your_database.db"
-    charset: str = ""
+    # ============数据库（MySQL）================
+    type: str = "mysql"
+    username: str = "liuyunpeng"
+    password: str = "B9PmYldVX0w4v9yV"
+    host: str = "mysql6.sqlpub.com"
+    port: str = "3311"
+    database: str = "mysql_huanglequ"
+    charset: str = "utf8mb4"
     pool: dict = {"min_size": 5, "max_size": 20, "timeout": 30}
 
     # sample_data  value data count
     value_count_limit: int = 100
 
     class Config:
-        env_file = os.path.join(ROOT_PATH, "deploy/.env")
+        env_file = os.path.join(ROOT_PATH, "config/.env")
         env_file_encoding = "utf-8"
         extra = "allow"
         case_sensitive = True

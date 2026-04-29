@@ -5,7 +5,7 @@
 
 import asyncio
 from typing import Any, Dict, List, Optional, Union
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 import json
 
@@ -35,10 +35,11 @@ class TableInfo:
     """表信息"""
     name: str
     schema: Optional[str]
-    columns: List[Dict[str, Any]]
-    primary_keys: List[str]
-    foreign_keys: List[Dict[str, Any]]
-    indexes: List[Dict[str, Any]]
+    comment: Optional[str] = None
+    columns: List[Dict[str, Any]] = field(default_factory=list)
+    primary_keys: List[str] = field(default_factory=list)
+    foreign_keys: List[Dict[str, Any]] = field(default_factory=list)
+    indexes: List[Dict[str, Any]] = field(default_factory=list)
     row_count: Optional[int] = None
 
 
@@ -95,12 +96,18 @@ class DatabaseConnector:
             connection_string = self._build_connection_string()
             pool_config = setting.pool
 
+            connect_args = {}
+            # MySQL 禁用 SSL（对应 pymysql ssl={"fake_flag_to_enable_tls": False}）
+            if self.db_type == DatabaseType.MYSQL:
+                connect_args["ssl"] = {"fake_flag_to_enable_tls": False}
+
             self.engine = create_engine(
                 connection_string,
                 poolclass=QueuePool,
                 pool_size=pool_config.get("min_size", 5),
                 max_overflow=pool_config.get("max_size", 20) - pool_config.get("min_size", 5),
                 pool_timeout=pool_config.get("timeout", 30),
+                connect_args=connect_args if connect_args else None,
                 echo=False,
             )
             # 测试连接
@@ -169,9 +176,18 @@ class DatabaseConnector:
         except:
             pass
 
+        # 获取表 Comment（MySQL）
+        table_comment = None
+        try:
+            comment_info = inspector.get_table_comment(table_name, schema=schema)
+            table_comment = comment_info.get("text") if comment_info else None
+        except:
+            pass
+
         return TableInfo(
             name=table_name,
             schema=schema,
+            comment=table_comment,
             columns=columns,
             primary_keys=pk_columns,
             foreign_keys=fk_info,

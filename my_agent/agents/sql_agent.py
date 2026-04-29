@@ -206,7 +206,7 @@ class SQLGenerateSearchAgent:
                         role="user",
                         parts=[types.Part(text=query)]
                     ),
-                    run_config=run_config
+                    # run_config=run_config
             ):
                 event_count += 1
                 # logger.info(f"[RUN_AGENT_EVENT] 事件 #{event_count}: {type(event).__name__}")
@@ -424,11 +424,16 @@ async def main():
     model = setting.DEFAULT_MODEL
     base_url = setting.LLM_BASE_URL
     api_key = setting.DEFAULT_LLM_API_KEY
+
     llm_config = {
         'model': model,
         'base_url': base_url,
         'api_key': api_key
     }
+
+    print("LLM 配置:", llm_config)
+
+    print(setting.EXTRA_BODY)
 
     agent = SQLGenerateSearchAgent(
         db_connector=db_connector,
@@ -437,7 +442,7 @@ async def main():
         use_loop_agent=True  # 启用 LoopAgent
     )
 
-    result = await agent.run("销售部门的员工有多少人？")
+    result = await agent.run("2025年第一季度各省移动宽带终端量与联通宽带终端量的具体数值分别是多少？差值是多少")
 
 
 if __name__ == "__main__":

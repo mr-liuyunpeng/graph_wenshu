@@ -44,7 +44,7 @@ def create_lite_llm_model(config: dict):
     try:
         # 对于 DashScope (通义千问)，需要特殊处理模型名
         # LiteLLM 格式: openai/<model_name> 或 provider/<model_name>
-        is_dashscope = 'dashscope' in (base_url or '').lower()
+        is_dashscope = 'openai' not in base_url
 
         if is_dashscope:
             # 通义千问通过 OpenAI 兼容接口
@@ -73,8 +73,11 @@ def create_lite_llm_model(config: dict):
         # 对于 DashScope，直接传递 enable_thinking=False
         # 这是 Google ADK LiteLlm 支持的直接参数
         if is_dashscope:
-            llm_params["enable_thinking"] = False
+            drop_params = setting.EXTRA_BODY
+            llm_params["extra_body"] = {"thinking": {"type": "disabled"}}
+            # llm_params["enable_thinking"] = False
             print(f"   ✅ DashScope 配置: enable_thinking=False")
+        print(f"   ✅ LiteLLM 配置: {llm_params}")
         # 创建并缓存单例 LiteLlm 实例到函数属性
         # 根据官方示例，LiteLlm 会直接使用这些参数
         instance = LiteLlm(**llm_params)
@@ -677,7 +680,7 @@ def create_adk_agent(
         # - tools: 工具列表（可选）
         # 确保 tools 是一个列表
         tools_list = tools if tools is not None else []
-        
+
         if LITE_LLM_AVAILABLE and llm_model:
             # 使用 LiteLLM 模型实例
             agent = ADKLlmAgent(

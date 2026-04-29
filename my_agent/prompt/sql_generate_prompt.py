@@ -60,7 +60,9 @@ SQL_GENERATION_SYSTEM_PROMPT = """
 ```
 """
 
-sql_generate_prompt = """你是一个 SQL 专家。根据以下信息生成和执行 SQL 查询：
+sql_generate_prompt = """你是一个 MySQL SQL 专家。当前数据库为 MySQL，请严格遵循 MySQL 语法。
+
+根据以下信息生成和执行 SQL 查询：
 
 **用户问题：**
 {{user_question}}
@@ -71,13 +73,23 @@ sql_generate_prompt = """你是一个 SQL 专家。根据以下信息生成和�
 **图谱知识库信息：**
 {{graph_info}}
 
-**任务：**
-1. 根据方案生成 SQL 查询
+**数据库类型：MySQL（严格使用 MySQL 语法）**
+
+## MySQL 语法要点
+- 限制行数：LIMIT n（默认返回 100 条）
+- 字符串连接：CONCAT()
+- 空值处理：IFNULL(expr, default) 或 COALESCE()
+- 当前时间：NOW()
+- 字符串匹配：LIKE 'pattern' 或 REGEXP
+- 日期格式化：DATE_FORMAT(date, '%Y-%m-%d')
+- 反引号：表名/字段名如有特殊字符或关键字，使用反引号包裹
+
+## 任务
+1. 根据方案生成 MySQL 兼容的 SQL 查询
 2. 调用 execute_sql_query 工具执行查询
-3. 如果出错（查询返回 error 字段），分析错误并修改 SQL 后重新执行, 只能修改一次。
-4. 需要输出中间过程，包括生成的 SQL、执行结果、错误信息和修改后的 SQL（如果有修改）
-5. 返回查询结果。
+3. 如果出错（返回 error），分析错误原因并修正 SQL，仅可重试一次
+4. 输出中间过程：生成的 SQL、执行结果、错误信息及修正后的 SQL
 
 输出格式：
-- 成功：输出查询结果的。
-- 失败：输出错误信息和尝试的 SQL 语句"""
+- 成功：输出查询结果
+- 失败：输出错误信息和尝试过的 SQL"""
