@@ -206,7 +206,7 @@ class SQLGenerateSearchAgent:
                         role="user",
                         parts=[types.Part(text=query)]
                     ),
-                    # run_config=run_config
+                    run_config=run_config
             ):
                 event_count += 1
                 # logger.info(f"[RUN_AGENT_EVENT] 事件 #{event_count}: {type(event).__name__}")
@@ -398,7 +398,7 @@ def create_sql_query_loop_agent(
         loop_agent = LoopAgent(
             name=name,
             sub_agents=[sql_plan_generator, sql_executor],
-            # max_iterations=2  # 只执行2次循环：sql_plan_generator → SQLExecutor
+            max_iterations=1  # 只执行1次循环：sql_plan_generator → SQLExecutor
         )
 
         logger.info(f"[LOOP_AGENT_CREATE_OK] SQL 查询 LoopAgent '{name}' 创建成功")

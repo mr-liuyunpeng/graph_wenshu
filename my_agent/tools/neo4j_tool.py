@@ -625,7 +625,109 @@ class Neo4jConnector:
             "query_vector": query_vector,
             "top_k": top_k,
         })
-    
+
+    # ============================================================
+    # 全文搜索方法（与向量搜索配合构成混合检索）
+    # ============================================================
+
+    def fulltext_search_tables_with_related(
+        self,
+        query_text: str,
+        top_k: int = 5,
+    ) -> List[Dict[str, Any]]:
+        """
+        全文搜索表，并返回一跳关联的表
+        """
+        query = """
+        CALL db.index.fulltext.queryNodes('table_fts', $query_text)
+        YIELD node as t, score
+        OPTIONAL MATCH (t)-[r]-(related:Table)
+        WITH t, score, collect(DISTINCT {
+            name: related.name,
+            description: related.description,
+            relationship: type(r)
+        }) as related_tables
+        RETURN t.name as table_name,
+               t.description as description,
+               score,
+               related_tables
+        ORDER BY score DESC
+        LIMIT $top_k
+        """
+        return self.execute_query(query, {
+            "query_text": query_text,
+            "top_k": top_k,
+        })
+
+    def fulltext_search_columns_with_related(
+        self,
+        query_text: str,
+        top_k: int = 5,
+    ) -> List[Dict[str, Any]]:
+        """
+        全文搜索字段，并返回所属表及一跳关联的表
+        """
+        query = """
+        CALL db.index.fulltext.queryNodes('column_fts', $query_text)
+        YIELD node as c, score
+        MATCH (t:Table)-[:HAS_COLUMN]->(c)
+        OPTIONAL MATCH (t)-[r]-(related:Table)
+        WITH c, t, score, collect(DISTINCT {
+            name: related.name,
+            description: related.description,
+            relationship: type(r)
+        }) as related_tables
+        RETURN c.name as column_name,
+               c.type as column_type,
+               c.description as column_description,
+               c.date_format as date_format,
+               c.sample_value as sample_value,
+               t.name as table_name,
+               t.description as table_description,
+               score,
+               related_tables
+        ORDER BY score DESC
+        LIMIT $top_k
+        """
+        return self.execute_query(query, {
+            "query_text": query_text,
+            "top_k": top_k,
+        })
+
+    def fulltext_search_text_values_with_related(
+        self,
+        query_text: str,
+        top_k: int = 10,
+    ) -> List[Dict[str, Any]]:
+        """
+        全文搜索文本值，并返回关联的字段、表及一跳关联的表
+        """
+        query = """
+        CALL db.index.fulltext.queryNodes('text_value_fts', $query_text)
+        YIELD node as v, score
+        MATCH (c:Column)-[:HAS_TEXT_VALUE]->(v)
+        MATCH (t:Table)-[:HAS_COLUMN]->(c)
+        OPTIONAL MATCH (t)-[r]-(related:Table)
+        WITH v, c, t, score, collect(DISTINCT {
+            name: related.name,
+            description: related.description,
+            relationship: type(r)
+        }) as related_tables
+        RETURN v.value as value,
+               c.name as column_name,
+               c.type as column_type,
+               t.name as table_name,
+               t.description as table_description,
+               score,
+               related_tables
+        ORDER BY score DESC
+        LIMIT $top_k
+        """
+        return self.execute_query(query, {
+            "query_text": query_text,
+            "top_k": top_k,
+        })
+
     def semantic_search_date_values_with_related(
         self,
         query_vector: List[float],
@@ -706,7 +808,104 @@ class Neo4jConnector:
                 traceback.print_exc()
         
         return results
-    
+
+    def _get_result_key(self, item: Dict[str, Any]) -> str:
+        """根据结果类型生成唯一键，用于 RRF 去重"""
+        if "column_name" in item and "value" in item:
+            return f"{item.get('table_name', '')}|{item.get('column_name', '')}|{item.get('value', '')}"
+        elif "column_name" in item:
+            return f"{item.get('table_name', '')}|{item.get('column_name', '')}"
+        else:
+            return item.get("table_name", "")
+
+    def _rrf_fusion(
+        self,
+        vector_results: List[Dict[str, Any]],
+        fulltext_results: List[Dict[str, Any]],
+        top_k: int,
+        k: int = 60,
+    ) -> List[Dict[str, Any]]:
+        """
+        RRF (Reciprocal Rank Fusion) 融合向量检索和全文检索结果
+
+        RRF_score(d) = sum(1 / (k + rank_i(d)))
+        """
+        scores: Dict[str, float] = {}
+        details: Dict[str, Dict[str, Any]] = {}
+
+        for rank, item in enumerate(vector_results, 1):
+            key = self._get_result_key(item)
+            scores[key] = scores.get(key, 0.0) + 1.0 / (k + rank)
+            details[key] = item
+
+        for rank, item in enumerate(fulltext_results, 1):
+            key = self._get_result_key(item)
+            scores[key] = scores.get(key, 0.0) + 1.0 / (k + rank)
+            if key not in details:
+                details[key] = item
+
+        ranked = sorted(scores.items(), key=lambda x: x[1], reverse=True)
+        return [details[key] for key, _ in ranked[:top_k]]
+
+    def hybrid_semantic_search_all_with_related(
+        self,
+        query_text: str,
+        query_vector: List[float],
+        search_type: str = "all",
+        top_k: int = 5,
+    ) -> Dict[str, List[Dict[str, Any]]]:
+        """
+        混合语义搜索：向量检索 + 全文检索，使用 RRF 融合结果
+
+        Args:
+            query_text: 查询文本（用于全文检索）
+            query_vector: 查询向量（用于向量检索）
+            search_type: 搜索类型 (all, table, column, value)
+            top_k: 每种类型最终返回数量
+
+        Returns:
+            各类型的融合搜索结果
+        """
+        self._try_init_fulltext_indexes()
+
+        results: Dict[str, List[Dict[str, Any]]] = {}
+        fetch_k = top_k * 2  # 扩大召回量供 RRF 融合
+
+        if search_type in ["all", "table"]:
+            try:
+                vector_tables = self.semantic_search_tables_with_related(query_vector, fetch_k)
+                try:
+                    fts_tables = self.fulltext_search_tables_with_related(query_text, fetch_k)
+                    results["tables"] = self._rrf_fusion(vector_tables, fts_tables, top_k)
+                except Exception:
+                    results["tables"] = vector_tables[:top_k]
+            except Exception:
+                pass
+
+        if search_type in ["all", "column"]:
+            try:
+                vector_columns = self.semantic_search_columns_with_related(query_vector, fetch_k)
+                try:
+                    fts_columns = self.fulltext_search_columns_with_related(query_text, fetch_k)
+                    results["columns"] = self._rrf_fusion(vector_columns, fts_columns, top_k)
+                except Exception:
+                    results["columns"] = vector_columns[:top_k]
+            except Exception:
+                pass
+
+        if search_type in ["all", "value"]:
+            try:
+                vector_values = self.semantic_search_text_values_with_related(query_vector, fetch_k)
+                try:
+                    fts_values = self.fulltext_search_text_values_with_related(query_text, fetch_k)
+                    results["text_values"] = self._rrf_fusion(vector_values, fts_values, top_k)
+                except Exception:
+                    results["text_values"] = vector_values[:top_k]
+            except Exception:
+                pass
+
+        return results
+
     # ============================================================
     # 增强的向量操作方法
     # ============================================================
@@ -873,7 +1072,49 @@ class Neo4jConnector:
                 results[index_name] = f"error: {str(e)}"
         
         return results
-    
+
+    def init_all_fulltext_indexes(self) -> Dict[str, Any]:
+        """
+        初始化所有实体类型的全文索引
+        
+        索引字段：
+        - table_fts: 表名 + 表描述
+        - column_fts: 字段名 + 字段描述
+        - text_value_fts: 字段值
+        """
+        indexes = [
+            ("table_fts", "Table", ["name", "description"]),
+            ("column_fts", "Column", ["name", "description"]),
+            ("text_value_fts", "TextValue", ["value"]),
+        ]
+        results = {}
+        for index_name, label, properties in indexes:
+            try:
+                prop_list = ", ".join(f"n.{p}" for p in properties)
+                query = f"""
+                CREATE FULLTEXT INDEX {index_name} IF NOT EXISTS
+                FOR (n:{label})
+                ON EACH [{prop_list}]
+                """
+                self.execute_write(query)
+                results[index_name] = "created"
+            except Exception as e:
+                results[index_name] = f"error: {str(e)}"
+        return results
+
+    _fts_indexes_initialized = False
+
+    def _try_init_fulltext_indexes(self):
+        """首次调用时自动创建全文索引（失败则静默降级为纯向量检索）"""
+        if Neo4jConnector._fts_indexes_initialized:
+            return
+        try:
+            self.init_all_fulltext_indexes()
+            logger.info("[NEO4J] 全文索引创建成功")
+        except Exception as e:
+            logger.warning(f"[NEO4J] 全文索引创建失败（将降级为纯向量检索）: {e}")
+        Neo4jConnector._fts_indexes_initialized = True
+
     # ============================================================
     # 查询方法
     # ============================================================
@@ -1492,9 +1733,9 @@ class SemanticSearchTool(BaseTool):
                     future = executor.submit(asyncio.run, embedding_service.embed_text(query))
                     embedding = future.result()
 
-            # 在 Neo4j 中搜索：支持按 search_type 定向搜索
-            results = self.neo4j.semantic_search_all_with_related(
-                embedding, search_type, top_k=top_k
+            # 混合检索：向量检索 + 全文检索，使用 RRF 融合结果
+            results = self.neo4j.hybrid_semantic_search_all_with_related(
+                query_text=query, query_vector=embedding, search_type=search_type, top_k=top_k
             )
             self.neo4j.disconnect()
             tables = results.get("tables", [])
@@ -1563,15 +1804,6 @@ class SemanticSearchTool(BaseTool):
                 "columns": columns,
                 "text_values": text_values,
             }
-            if tool_context and hasattr(tool_context, 'session') and tool_context.session:
-                if hasattr(tool_context.session, 'state'):
-                    tool_context.session.state["graph_info"] = data
-                    logger.info(f"[TOOL_STATE_SAVE_OK] SQL 已成功保存到 session.state['sql']")
-                else:
-                    logger.warning(f"[TOOL_STATE_SAVE_FAIL] tool_context.session 没有 state 属性")
-            else:
-                logger.warning(f"[TOOL_STATE_SAVE_FAIL] tool_context.session 不可用，使用返回值作为备用")
-
             # 构建包含字段类型的 display_text，帮助 LLM 理解结果
             display_parts = []
             if tables:

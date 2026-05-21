@@ -49,9 +49,6 @@ class Settings(BaseSettings):
     LOGGER_FORMAT: str = f"%(asctime)s -> %(levelname)-7s | %(module)-18s|%(lineno)4d | %(message)s"
     DEFAULT_LLM_MODEL: str = "Qwen2-72B-Instruct-GPTQ-Int4"
     MILVUS_COLLECTION_VERSION: str = "v1.2.1"
-    ABILITY_SERVER: str = "http://192.168.32.155:6830/aibox/v1/ability"
-    EMBEDDING_SERVER: str = "http://192.168.32.117:6810/aibox/v1/embedding"
-    MLLM_SERVER: str = "http://192.168.32.155:6825/aibox/v1/llm/chat/completions"
 
     # ===LLM===
     LLM_BASE_URL: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
@@ -76,10 +73,8 @@ class Settings(BaseSettings):
     DEFAULT_EMBEDDING_DIMENSION : int = 1024
     DEFAULT_EMBEDDING_KEY: str = "sk-yzniabgxyibqpjmunttiryrsrurocxizvtcqafabbtxjudug"
 
-
     # ===其他===
     LITE_LLM_AVAILABLE: bool = True
-
 
     FTLANG_CACHE: str = os.path.join(ROOT_PATH, "resources/fast_langdetect")
     MAX_DOCUMENT_PROCESSING_REQUESTS: int = 10
