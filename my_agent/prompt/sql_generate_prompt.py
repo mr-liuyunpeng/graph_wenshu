@@ -65,7 +65,7 @@ sql_generate_prompt = """你是一个 MySQL SQL 专家。当前数据库为 MySQ
 根据以下信息生成和执行 SQL 查询：
 
 **用户问题：**
-{{user_question}}
+（请参考上面用户消息中的当前问题内容）
 
 **SQL 查询方案：**
 {{sql_plan}}

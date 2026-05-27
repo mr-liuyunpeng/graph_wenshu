@@ -12,6 +12,7 @@ from tools.base import create_adk_agent, create_lite_llm_model
 from google.adk.agents import LlmAgent, InvocationContext
 
 from utility import logger
+from utility.utility import sanitize_for_state
 
 
 class SqlPlanAgentConfig(BaseModel):
@@ -119,7 +120,7 @@ class SqlPlanAgent(Agent):
                 result = self.output_schema.model_validate_json(result).model_dump(
                     exclude_none=True
                 )
-            event.actions.state_delta[self.output_key] = result
+            event.actions.state_delta[self.output_key] = sanitize_for_state(result)
 
     def __save_neo4j_content(self, event: Event, ctx: InvocationContext):
         if event.author != self.name:
@@ -140,9 +141,9 @@ class SqlPlanAgent(Agent):
                         "columns": (existing.get("columns", []) or []) + (neo4j_content.get("columns", []) or []),
                         "text_values": (existing.get("text_values", []) or []) + (neo4j_content.get("text_values", []) or []),
                     }
-                    event.actions.state_delta["graph_info"] = merged
+                    event.actions.state_delta["graph_info"] = sanitize_for_state(merged)
                 else:
-                    event.actions.state_delta["graph_info"] = neo4j_content
+                    event.actions.state_delta["graph_info"] = sanitize_for_state(neo4j_content)
 
 
 def getSqlPlanAgent(llm_config, tools):

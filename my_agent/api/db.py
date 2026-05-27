@@ -1,6 +1,7 @@
 """SQLite 数据库层：存储用户配置、会话、消息、画像"""
 import sqlite3
 import json
+from decimal import Decimal
 import uuid
 import threading
 from datetime import datetime
@@ -8,6 +9,12 @@ from typing import Optional, List, Dict, Any
 
 DB_PATH = None
 _local = threading.local()
+
+
+def _json_default(value):
+    if isinstance(value, Decimal):
+        return int(value) if value == value.to_integral_value() else float(value)
+    return str(value)
 
 
 def init_db(path: str):
@@ -50,6 +57,7 @@ def init_db(path: str):
             role TEXT NOT NULL,
             content TEXT DEFAULT '',
             msg_type TEXT DEFAULT 'text',
+            metadata TEXT DEFAULT '{}',
             feedback TEXT,
             created_at TEXT
         );
@@ -71,6 +79,20 @@ def init_db(path: str):
         );
     """)
     conn.commit()
+
+    # 迁移：给旧版 messages 表添加 metadata 列（若不存在）
+    _migrate_add_metadata_column()
+
+
+def _migrate_add_metadata_column():
+    conn = _get_conn()
+    try:
+        cols = conn.execute("PRAGMA table_info(messages)").fetchall()
+        if not any(c["name"] == "metadata" for c in cols):
+            conn.execute("ALTER TABLE messages ADD COLUMN metadata TEXT DEFAULT '{}';")
+            conn.commit()
+    except Exception:
+        pass
 
 
 def _get_conn() -> sqlite3.Connection:
@@ -207,11 +229,11 @@ def update_conversation_title(session_id: str, title: str, last_message: str):
     conn.commit()
 
 
-def save_message(session_id: str, role: str, content: str, msg_type: str = "text") -> int:
+def save_message(session_id: str, role: str, content: str, msg_type: str = "text", metadata: dict = None) -> int:
     conn = _get_conn()
     cur = conn.execute(
-        "INSERT INTO messages (session_id, role, content, msg_type, created_at) VALUES (?,?,?,?,?)",
-        (session_id, role, content, msg_type, datetime.now().isoformat())
+        "INSERT INTO messages (session_id, role, content, msg_type, metadata, created_at) VALUES (?,?,?,?,?,?)",
+        (session_id, role, content, msg_type, json.dumps(metadata or {}, ensure_ascii=False, default=_json_default), datetime.now().isoformat())
     )
     conn.commit()
     return cur.lastrowid
@@ -223,7 +245,15 @@ def get_messages(session_id: str) -> List[dict]:
         "SELECT * FROM messages WHERE session_id=? ORDER BY id ASC",
         (session_id,)
     ).fetchall()
-    return [dict(r) for r in rows]
+    result = []
+    for r in rows:
+        d = dict(r)
+        try:
+            d["metadata"] = json.loads(d.get("metadata", "{}"))
+        except Exception:
+            d["metadata"] = {}
+        result.append(d)
+    return result
 
 
 def update_message_feedback(message_id: int, feedback: str):

@@ -18,6 +18,7 @@ from tools.database_tool import DatabaseConnector
 from tools.neo4j_tool import Neo4jConnector
 from tools.sql_excute_tool import create_sql_executor_tool
 from utility import logger
+from utility.utility import sanitize_for_state
 
 
 # ============================================================
@@ -90,8 +91,18 @@ class SQLExecutorAgent(BaseAgent):
 
         # 从会话状态获取信息，并保留原始 sql_plan
         sql_plan = ctx.session.state.get("sql_plan", "")
-        user_question = ctx.session.state.get("user_question", "")
         graph_info = ctx.session.state.get("graph_info", "")
+
+        # 从 ADK event history 提取当前用户问题（state 已瘦身，不再存 user_question）
+        user_question = ""
+        for ev in reversed(ctx.session.events):
+            if getattr(ev, 'author', '') == 'user' and ev.content and ev.content.parts:
+                user_question = next(
+                    (getattr(p, 'text', '') for p in ev.content.parts if getattr(p, 'text', None)),
+                    ""
+                )
+                if user_question:
+                    break
 
         logger.info(f"[SQL_EXECUTOR_INPUT] 读取会话状态信息:")
         logger.info(f"[SQL_EXECUTOR_INPUT] - user_question: {user_question}")
@@ -105,14 +116,14 @@ class SQLExecutorAgent(BaseAgent):
             logger.info(f"[SQL_EXECUTOR_EVENT] 输出内容: {event}")
             for part in event.content.parts:
                 if part.function_call:
-                    event.actions.state_delta = part.function_call.args
+                    event.actions.state_delta = sanitize_for_state(part.function_call.args)
                     logger.info(f"[SQL_EXECUTOR_LLM_RESPONSE] LLM 响应文本: {part}")
                 if part.function_response and part.function_response.name == "execute_sql_query":
                     if not part.function_response.response.get("error"):
                         event.actions.escalate = True
-                        event.actions.state_delta = {"database_data": part.function_response.response.get("data")}
+                        event.actions.state_delta = sanitize_for_state({"database_data": part.function_response.response.get("data")})
                     else:
-                        event.actions.state_delta = {"error": part.function_response.response.get("error")}
+                        event.actions.state_delta = sanitize_for_state({"error": part.function_response.response.get("error")})
             yield event
 
         logger.info(f"[SQL_EXECUTOR_END] {self.name} 智能体执行完成，共处理 {event_count} 个事件")

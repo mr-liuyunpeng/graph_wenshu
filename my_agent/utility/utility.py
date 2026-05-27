@@ -57,3 +57,23 @@ def abspath(r_path):
     sh_path = '/'.join(path.split('\\'))
 
     return sh_path
+
+
+# ============================================================
+# 清洗不可 JSON 序列化的对象（Decimal→float/int），供 ADK state 持久化前使用
+# ============================================================
+from typing import Any
+from decimal import Decimal
+
+
+def sanitize_for_state(obj: Any) -> Any:
+    """递归清洗对象，去除 Decimal 等不可 JSON 序列化的类型，供 ADK state 使用。"""
+    if isinstance(obj, Decimal):
+        return int(obj) if obj == obj.to_integral_value() else float(obj)
+    if isinstance(obj, dict):
+        return {k: sanitize_for_state(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [sanitize_for_state(v) for v in obj]
+    if isinstance(obj, tuple):
+        return tuple(sanitize_for_state(v) for v in obj)
+    return obj

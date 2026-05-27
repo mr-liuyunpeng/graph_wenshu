@@ -2,8 +2,10 @@
 import os
 import sys
 import json
+import traceback
 import uuid
 import re
+import time
 from decimal import Decimal
 from fastapi import APIRouter, Request
 from fastapi.responses import StreamingResponse
@@ -21,6 +23,34 @@ from api.deps import get_llm_config, get_current_user_id
 router = APIRouter()
 
 AGENT_CACHE = {}
+
+# 全局 ADK DatabaseSessionService（跨请求/重启持久化上下文）
+_db_session_service = None
+
+
+def _get_db_session_service():
+    global _db_session_service
+    if _db_session_service is None:
+        # 项目根目录：my_agent/api/chat_routes.py -> 向上三级
+        project_root = os.path.dirname(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        )
+        db_dir = os.path.join(project_root, "data")
+        os.makedirs(db_dir, exist_ok=True)
+        db_path = os.path.join(db_dir, "sessions.db")
+        # SQLAlchemy SQLite URL：三个斜杠后接绝对路径（Windows 路径统一使用 / 分隔）
+        db_url = f"sqlite+aiosqlite:///{db_path.replace(os.sep, '/')}"
+        from google.adk.sessions import DatabaseSessionService
+        _db_session_service = DatabaseSessionService(db_url=db_url)
+        print("db_url", db_url)
+        # 开启 WAL 模式：提升并发写入性能，避免长时间 SSE 连接时 database is locked
+        try:
+            import sqlite3
+            with sqlite3.connect(db_path) as conn:
+                conn.execute("PRAGMA journal_mode=WAL;")
+        except Exception:
+            traceback.print_exc()
+    return _db_session_service
 
 
 def _json_default(value):
@@ -153,33 +183,6 @@ def _query_result_to_markdown(result):
     return "\n".join(lines)
 
 
-PLAN_START_MARKER = "/*FINAL_ANSWER*/"
-
-
-def _split_final_answer(author, text, buf, marker_seen):
-    """缓冲区检测 /*FINAL_ANSWER*/ → 返回 (before, after_began)。
-    before: 标记前的文本（空字符串表示已被缓冲）
-    after_began: True 表示本次/之前已跨过标记，后续文本为 plan 正文。
-    对所有 author 生效。"""
-    if marker_seen.get(author):
-        return text, True
-
-    pending = buf.get(author, "") + text
-    idx = pending.find(PLAN_START_MARKER)
-    if idx >= 0:
-        buf[author] = ""
-        marker_seen[author] = True
-        after = pending[idx + len(PLAN_START_MARKER):]
-        return after, True
-
-    keep = len(PLAN_START_MARKER) - 1
-    if len(pending) <= keep:
-        buf[author] = pending
-        return "", False
-    buf[author] = pending[-keep:]
-    return pending[:-keep], False
-
-
 def _get_or_create_agent(llm_config: dict = None):
     from agents.sql_agent import SQLGenerateSearchAgent
     from tools.database_tool import DatabaseConnector
@@ -241,6 +244,7 @@ async def chat_messages(session_id: str):
             "role": m["role"],
             "content": m["content"],
             "type": m["msg_type"],
+            "metadata": m.get("metadata", {}),
             "timestamp": m["created_at"],
         }
         for m in msgs
@@ -266,11 +270,42 @@ async def chat_send(payload: ChatSendRequest, request: Request):
         final_text_accumulated = ""  # /*FINAL_ANSWER*/ 后的正文（不进入 thinking）
         assistant_msg_id = None
         thinking_msg_id = None
-        visible_author_output = {}
-        processed_content_hashes = set()  # 防止重复内容
         sent_sql = False       # 是否已发送过 sql 事件
         sent_data = False      # 是否已发送过 query_data 事件
         sent_plot = False      # 是否已发送过 plot 事件
+        tag_star_buf = {}      # author → 缓冲文本，等待 /* 标签确认（≥15 字符后冲刷）
+        tool_calls = []        # 工具调用记录，用于前端面板展示
+        tool_id_counter = 0    # 工具调用 ID 自增
+
+        def _tool_panel_update():
+            """发送当前工具调用状态快照"""
+            def _fmt_tool(t):
+                # 创建副本并确保 JSON 序列化兼容，移除 None 字段
+                tc = dict(t)
+                for key in ('startTime', 'endTime'):
+                    if tc.get(key) is None:
+                        tc.pop(key, None)
+                return tc
+            return _sse({'type': 'tool_panel', 'tools': [_fmt_tool(t) for t in tool_calls]})
+
+        def _find_running_tool(tool_name: str):
+            """找到最后一个运行中的指定工具"""
+            for tc in reversed(tool_calls):
+                if tc.get('status') == 'running' and tc.get('name') == tool_name:
+                    return tc
+            return None
+
+        def _mark_tool_done(tool_name: str, *, success: bool = True, result=None):
+            """标记工具执行完成或失败"""
+            tc = _find_running_tool(tool_name)
+            if tc:
+                tc['status'] = 'completed' if success else 'failed'
+                tc['endTime'] = time.time()
+                if result is not None:
+                    tc['result'] = result
+                return True
+            # 未找到对应 running 工具 → 补偿性追加记录
+            return False
 
         yield _sse({'type': 'status', 'content': 'started'})
 
@@ -278,110 +313,170 @@ async def chat_send(payload: ChatSendRequest, request: Request):
             agent = _get_or_create_agent(llm_config)
 
             from google.adk.runners import Runner
-            from google.adk.sessions import InMemorySessionService
             from google.adk.agents import RunConfig
             from google.adk.agents.run_config import StreamingMode
             from google.genai import types
 
-            session_service = InMemorySessionService()
+            session_service = _get_db_session_service()
             runner = Runner(
                 agent=agent._adk_agent,
                 app_name="sql_query",
-                session_service=session_service,
+                session_service=session_service
             )
 
-            initial_state = {
-                "user_question": payload.query,
-                "graph_info": "",
-                "sql_plan": "",
-                "query_result": "",
-                "sql": "",
-                "error": "",
-                "plot_metadata": "",
-                "database_data": "",
-                "plot_data": "",
-            }
-
-            session = await session_service.create_session(
+            adk_session_id = payload.session_id
+            # get-first：已存在的 session 直接复用，首次对话才创建
+            session = await session_service.get_session(
                 app_name="sql_query",
-                user_id="user",
-                state=initial_state,
+                user_id=uid,
+                session_id=adk_session_id
             )
+            if not session:
+                session = await session_service.create_session(
+                    app_name="sql_query",
+                    user_id=uid,
+                    session_id=adk_session_id,
+                )
 
             run_config = RunConfig()
             run_config.streaming_mode = StreamingMode.SSE
 
             async for event in runner.run_async(
-                user_id="user", session_id=session.id,
+                user_id=uid, session_id=adk_session_id,
                 new_message=types.Content(role="user", parts=[types.Part(text=payload.query)]),
-                run_config=run_config,
+                run_config=run_config
             ):
                 author = getattr(event, 'author', '')
 
                 if hasattr(event, 'content') and event.content and event.content.parts:
                     for part in event.content.parts:
-                        # ── 思考过程 ──
-                        if getattr(part, 'thought', False) and part.text:
-                            # 基于作者累计文本去重，防止分片或前后空白导致重复
-                            curr = visible_author_output.get(author, '')
-                            candidate = curr + part.text
-                            full_hash = hash(candidate)
-                            if full_hash not in processed_content_hashes:
-                                thinking_accumulated += part.text
-                                yield _sse({'type': 'thinking', 'content': part.text})
-                                processed_content_hashes.add(full_hash)
-                                visible_author_output[author] = candidate
-                            continue
-
                         # ── 工具调用 ──
                         if hasattr(part, 'function_call') and part.function_call:
                             fc = part.function_call
+                            tool_id_counter += 1
+                            tool_info = {
+                                'id': f'tool_{tool_id_counter}',
+                                'name': fc.name,
+                                'args': fc.args,
+                                'status': 'running',
+                                'startTime': time.time(),
+                            }
+                            tool_calls.append(tool_info)
                             yield _sse({'type': 'tool_call', 'content': fc.name, 'args': fc.args})
+                            yield _tool_panel_update()
                             continue
+                        # ── 思考过程 ──
+                        if hasattr(part, 'text') and part.text and event.partial is True:
+                            try:
+                                print(f"=========={author}============: {part.text}")
+                                if author == 'PlotGenerator':
+                                    continue
+                                text = part.text
+                                if "/*" in text or "/*" in tag_star_buf.get(author, ''):
+                                    # 检测到 /* 或正在缓冲 → 累积直到有 ≥15 字符确认标签
+                                    buf = tag_star_buf.get(author, '') + text
+                                    star_idx = buf.find('/*')
+                                    if star_idx >= 0 and len(buf) - star_idx >= 15:
+                                        # 标签已完整可确认，冲刷缓冲区
+                                        match = re.search(r"\/\*PLANNING\*\/|\/\*ACTION\*\/|\/\*REASONING\*\/|\/\*REPLANNING\*\/|\/\*FINAL_ANSWER\*\/", buf)
+                                        if match:
+                                            key_word = match[0]
+                                            match_start = match.start()
+                                            match_end = match.end()
 
-                        # ── 普通文本（非 thought 的文本 → /*FINAL_ANSWER*/ 后的正文）
-                        if hasattr(part, 'text') and part.text:
-                            if author == 'PlotGenerator':
-                                continue
+                                            # 标签前面的正文 → 立刻 flush，不再残留到下一轮
+                                            pre_text = buf[:match_start].strip()
+                                            if pre_text:
+                                                thinking_accumulated += pre_text
+                                                yield _sse({'type': 'thinking', 'content': pre_text})
 
-                            text = part.text
+                                            # 标签本身 → 发出（保留原有行为）
+                                            thinking_accumulated += key_word
+                                            yield _sse({'type': 'thinking', 'content': key_word})
 
-                            # 标签标记（PLANNING/REASONING/ACTION 等）→ 进入 thinking
-                            if any(text.strip().startswith(m) for m in (
-                                '/*PLANNING', '/*REPLANNING', '/*ACTION', '/*REASONING',
-                                '/*REASIN', '/*PLANNIG', '/*RSO'
-                            )):
-                                curr = visible_author_output.get(author, '')
-                                candidate = curr + text
-                                full_hash = hash(candidate)
-                                if full_hash not in processed_content_hashes:
+                                            # 标签尾部之后的新内容 → 放入 buffer，而不是 re.sub 残留整段
+                                            tag_star_buf[author] = buf[match_end:]
+                                        else:
+                                            thinking_accumulated += buf
+                                            yield _sse({'type': 'thinking', 'content': buf})
+                                            tag_star_buf[author] = ""
+                                        continue
+                                    # 还不够 15 字符，继续缓冲
+                                    tag_star_buf[author] = buf
+                                    continue
+
+                                if tag_star_buf.get(author):
+                                    text = tag_star_buf.get(author) + text
                                     thinking_accumulated += text
                                     yield _sse({'type': 'thinking', 'content': text})
-                                    processed_content_hashes.add(full_hash)
-                                    visible_author_output[author] = candidate
-                                continue
+                                    tag_star_buf[author] = ""
+                                else:
+                                    thinking_accumulated += text
+                                    yield _sse({'type': 'thinking', 'content': text})
+                                final_text_accumulated += text
+                            except:
+                                traceback.print_exc()
 
-                            # 其他普通文本 → /*FINAL_ANSWER*/ 后的正文，不进入 thinking
-                            final_text_accumulated += text
+                        # # ── 普通文本（非 thought 的文本 → /*FINAL_ANSWER*/ 后的正文）
+                        # if getattr(part, 'thought', False) and part.text:
+                        #     # 基于作者累计文本去重，防止分片或前后空白导致重复
+                        #     curr = visible_author_output.get(author, '')
+                        #     candidate = curr + part.text
+                        #     full_hash = hash(candidate)
+                        #     if full_hash not in processed_content_hashes:
+                        #         thinking_accumulated += part.text
+                        #         print(f"[================THINKING===============] {part.text}")
+                        #         yield _sse({'type': 'thinking', 'content': part.text})
+                        #         processed_content_hashes.add(full_hash)
+                        #         visible_author_output[author] = candidate
+                        #     continue
 
                 # ── 工具执行结果 ──
                 if hasattr(event, 'function_response') and event.function_response:
                     fr = event.function_response
+                    tool_name = getattr(fr, 'name', '')
+
+                    # ── 解析工具返回值 ──
                     resp_data = None
+                    success = True
                     try:
-                        if hasattr(fr, 'response'):
-                            raw = fr.response
-                            if isinstance(raw, dict):
-                                resp_data = raw.get('data') or raw.get('display_text', str(raw)[:300])
-                            elif isinstance(raw, str):
-                                try:
-                                    d = json.loads(raw)
-                                    resp_data = d.get('data') or d.get('display_text', str(d)[:300])
-                                except:
-                                    resp_data = str(raw)[:300]
-                    except:
-                        resp_data = str(getattr(fr, 'response', ''))[:300]
-                    yield _sse({'type': 'tool_result', 'content': f'{fr.name} 完成', 'tool': fr.name, 'data': resp_data})
+                        raw = getattr(fr, 'response', None)
+                        if isinstance(raw, dict):
+                            resp_data = raw.get('data') or raw.get('display_text', str(raw)[:300])
+                        elif isinstance(raw, str):
+                            try:
+                                d = json.loads(raw)
+                                resp_data = d.get('data') or d.get('display_text', str(d)[:300])
+                            except:
+                                resp_data = str(raw)[:300]
+                        else:
+                            resp_data = str(raw)[:300] if raw is not None else ''
+                    except Exception as resp_err:
+                        success = False
+                        resp_data = f"解析失败: {resp_err}"
+
+                    # 标记工具完成（成功或失败）
+                    found = _mark_tool_done(tool_name, success=success, result=resp_data)
+
+                    # 兜底：如果 running 记录找不到了，补偿追加一条
+                    if not found:
+                        tool_id_counter += 1
+                        tool_calls.append({
+                            'id': f'tool_{tool_id_counter}',
+                            'name': tool_name,
+                            'status': 'completed' if success else 'failed',
+                            'startTime': time.time(),
+                            'endTime': time.time(),
+                            'result': resp_data,
+                        })
+
+                    yield _sse({
+                        'type': 'tool_result',
+                        'content': f'{tool_name} {"完成" if success else "失败"}',
+                        'tool': tool_name,
+                        'data': resp_data
+                    })
+                    yield _tool_panel_update()
 
                 # ── 实时状态检测：SQL / 数据一旦就绪立即推送 ──
                 if hasattr(event, 'actions') and event.actions and hasattr(event.actions, 'state_delta'):
@@ -404,7 +499,7 @@ async def chat_send(payload: ChatSendRequest, request: Request):
 
             # ======== Agent 完成 → 最终卡片 ========
             final_session = await session_service.get_session(
-                app_name="sql_query", user_id="user", session_id=session.id,
+                app_name="sql_query", user_id=uid, session_id=adk_session_id,
             )
             final_state = final_session.state if final_session else {}
 
@@ -454,25 +549,86 @@ async def chat_send(payload: ChatSendRequest, request: Request):
                     sent_plot = True
                     yield _sse({'type': 'plot', 'content': '', **plot_payload})
 
+            # 组装结构化元数据，供历史会话复现卡片渲染
+            assistant_metadata = {}
+            if sql:
+                assistant_metadata['sqlContent'] = sql
+            if sent_data:
+                # 提取最后规范化结果：复用 _normalize_query_result 逻辑
+                normalized_final = None
+                if database_data:
+                    normalized_final = _normalize_query_result(database_data)
+                elif query_result:
+                    clean = _clean_process_tags(query_result)
+                    if clean:
+                        normalized_final = _normalize_query_result(clean)
+                if normalized_final:
+                    assistant_metadata['queryResult'] = normalized_final
+            if not sent_plot:
+                plot_payload = {}
+                if plot_metadata:
+                    pm = _parse_json_like(plot_metadata)
+                    if pm:
+                        plot_payload['metadata'] = pm
+                    else:
+                        plot_payload['metadataRaw'] = str(plot_metadata)
+                if database_data:
+                    dd = _parse_json_like(database_data)
+                    if dd is not None:
+                        plot_payload['data'] = dd
+                    else:
+                        plot_payload['rawData'] = str(database_data)[:2000]
+                if plot_data:
+                    pd = _parse_json_like(plot_data)
+                    if pd:
+                        plot_payload['plotData'] = pd
+                if plot_payload:
+                    assistant_metadata['plotData'] = plot_payload
+
+            # 保存工具调用快照（供历史会话复现 tool_panel）
+            if tool_calls:
+                import copy
+                tool_snapshot = copy.deepcopy(tool_calls)
+                for tc in tool_snapshot:
+                    # 移除函数引用等不可序列化对象，确保 JSON 安全
+                    tc.pop('callable', None)
+                    # 秒级时间戳转毫秒整数，适配前端
+                    for key in ('startTime', 'endTime'):
+                        v = tc.get(key)
+                        if isinstance(v, float):
+                            tc[key] = int(v * 1000)
+                        elif v is None:
+                            tc.pop(key, None)
+                assistant_metadata['toolCalls'] = tool_snapshot
+
             # 保存思考过程
             if thinking_accumulated.strip():
                 thinking_msg_id = save_message(
                     payload.session_id, "assistant",
-                    thinking_accumulated.strip(), "thinking"
+                    thinking_accumulated.strip(), "thinking", {}
                 )
 
-            # 清理 final_text（移除标签标记）用于历史消息存储
+            # 保存最终助手消息（结构化元数据留在 metadata 中，content 保持纯文本用于降级兼容）
             display_text = _clean_process_tags(final_text_accumulated) if final_text_accumulated else ""
             accumulated_text = "\n".join(filter(None, [display_text or "", sql]))
             assistant_msg_id = save_message(
                 payload.session_id, "assistant",
-                accumulated_text or "查询完成", "text"
+                accumulated_text or "查询完成", "result_card", assistant_metadata
             )
 
         except Exception as e:
+            # Agent 整体异常 → 所有运行中的工具标记为失败
+            for tc in tool_calls:
+                if tc.get('status') == 'running':
+                    tc['status'] = 'failed'
+                    tc['endTime'] = time.time()
+                    tc['result'] = f'中断: {e}'
+            if tool_calls:
+                yield _tool_panel_update()
+
             yield _sse({'type': 'error', 'content': f'运行错误: {str(e)}'})
             if not assistant_msg_id:
-                save_message(payload.session_id, "assistant", f"错误: {e}", "text")
+                save_message(payload.session_id, "assistant", f"错误: {e}", "text", {})
 
         yield _sse({'type': 'done', 'content': '', 'messageId': assistant_msg_id, 'thinkingMessageId': thinking_msg_id})
 

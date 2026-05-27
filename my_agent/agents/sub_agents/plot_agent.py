@@ -21,6 +21,7 @@ from prompt.plot_metadata_prompt import plot_metadata_prompt
 from tools.base import create_lite_llm_model
 from tools.plot_data_transform_tool import _transform_data
 from utility import logger
+from utility.utility import sanitize_for_state
 
 
 class AgentConfig(BaseModel):
@@ -128,14 +129,14 @@ class PlotAgent(Agent):
                 result = self.output_schema.model_validate_json(result).model_dump(
                     exclude_none=True
                 )
-            event.actions.state_delta[self.output_key] = result
+            event.actions.state_delta[self.output_key] = sanitize_for_state(result)
 
     def __save_plot_data_content(self, event, ctx: InvocationContext):
         if ctx.session.state.get("plot_metadata"):
             plot_metadata = ctx.session.state.get("plot_metadata")
             plot_data = _transform_data(database_data=ctx.session.state.get("database_data"),
                                         plot_metadata=plot_metadata.PlotMetadata)
-            event.actions.state_delta["plot_data"] = plot_data
+            event.actions.state_delta["plot_data"] = sanitize_for_state(plot_data)
 
 
 def getPlotAgent(llm_config):

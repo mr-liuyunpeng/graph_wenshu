@@ -28,18 +28,26 @@ def create_lite_llm_model(config: dict):
     """
     创建 LiteLLM 模型实例（用于第三方模型如通义千问）
     
-    使用函数属性实现单例模式，避免使用 global 关键字
+    按 config 内容缓存实例，避免 api_key 变更后仍使用旧实例
     
     Returns:
         LiteLlm 实例，如果配置不完整则返回 None
     """
-    # 如果已经创建过实例，直接返回单例
-    if hasattr(create_lite_llm_model, '_instance') and create_lite_llm_model._instance is not None:
-        return create_lite_llm_model._instance
+    import hashlib
+    model = config.get('model') or ''
+    base_url = config.get('base_url') or ''
+    api_key = config.get('api_key') or ''
+    cache_key = hashlib.md5(f"{model}|{base_url}|{api_key}".encode()).hexdigest()
 
-    model = config.get('model')
-    base_url = config.get('base_url')
-    api_key = config.get('api_key')
+    # 按 config 内容缓存
+    if not hasattr(create_lite_llm_model, '_cache'):
+        create_lite_llm_model._cache = {}
+    if cache_key in create_lite_llm_model._cache:
+        return create_lite_llm_model._cache[cache_key]
+
+    # 确保底层 litellm 库能找到 api_key
+    if api_key:
+        os.environ["OPENAI_API_KEY"] = api_key
 
     try:
         # 对于 DashScope (通义千问)，需要特殊处理模型名
@@ -81,7 +89,7 @@ def create_lite_llm_model(config: dict):
         # 创建并缓存单例 LiteLlm 实例到函数属性
         # 根据官方示例，LiteLlm 会直接使用这些参数
         instance = LiteLlm(**llm_params)
-        create_lite_llm_model._instance = instance
+        create_lite_llm_model._cache[cache_key] = instance
         return instance
     except Exception as e:
         print(f"⚠️ 创建 LiteLLM 模型失败: {e}")
