@@ -15,6 +15,7 @@ from google.adk.agents.run_config import StreamingMode
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from agents.sub_agents.plot_agent import getPlotAgent
 from google.adk.a2a.utils.agent_to_a2a import to_a2a
+from agents.router_workflow_agent import create_bi_router_workflow_agent
 from agents.sub_agents.sql_plan_agent import getSqlPlanAgent
 from agents.sub_agents.sql_excute_agent import SQLExecutorAgent
 from utility import logger
@@ -67,20 +68,18 @@ class SQLGenerateSearchAgent:
         """初始化 ADK Agent"""
         try:
             logger.info(f"[DEBUG] 开始初始化查询计划智能体，模型: {self.llm_config}")
-            self._loop_agent = create_sql_query_loop_agent(
-                name="SQLQueryLoop",
+            self._workflow_agent = create_bi_router_workflow_agent(
+                name="BIQueryWorkflow",
                 db_connector=self.db_connector,
                 neo4j_connector=self.neo4j_connector,
                 llm_config=self.llm_config
             )
-            self.plot_agent = getPlotAgent(self.llm_config)
-            sequential_agent = SequentialAgent(name="sequential_agent", sub_agents=[self._loop_agent, self.plot_agent])
 
-            if self._loop_agent and self.plot_agent:
-                logger.info("[OK] SQL 查询 LoopAgent 初始化成功")
-                self._adk_agent = sequential_agent
+            if self._workflow_agent:
+                logger.info("[OK] BI Router + Workflow Agent 初始化成功")
+                self._adk_agent = self._workflow_agent
             else:
-                logger.warning("[WARN] LoopAgent 创建失败")
+                logger.warning("[WARN] BI Router + Workflow Agent 创建失败")
         except Exception as e:
             logger.error(f"[ERROR] 初始化智能体失败: {e}")
             traceback.print_exc()
@@ -142,7 +141,16 @@ class SQLGenerateSearchAgent:
                 "error": "",
                 "plot_metadata": "",
                 "database_data": "",
-                "plot_data": ""
+                "plot_data": "",
+                "route_task": "",
+                "route_reason": "",
+                "route_decision": {},
+                "previous_sql": "",
+                "previous_sql_plan": "",
+                "previous_query_result": "",
+                "previous_database_data": "",
+                "previous_plot_metadata": "",
+                "previous_graph_info": ""
             }
             logger.info(f"[RUN_STATE_INIT_OK] 会话状态初始化完成，包含 {len(initial_state)} 个字段")
 

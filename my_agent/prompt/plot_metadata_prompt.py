@@ -14,9 +14,29 @@ plot_metadata_prompt = """
 1. 用户问题：question  
 2. 查询数据的 SQL 语句：sql  
 3. SQL查询的数据库数据：database_data
+4. 当前工作流任务：route_task
 
 你的任务是：
 根据 question、sql、database_data，按照“逐步推理（Chain-of-Thought）”方式进行图表构建思考，请一步步思考，并输出最终图表的设计结果。
+
+---
+
+## 当前上下文
+
+当前工作流任务：{{route_task}}
+Router 判断原因：{{route_reason}}
+
+当前 SQL：{{sql}}
+当前查询数据：{{database_data}}
+
+上一轮图表配置：{{previous_plot_metadata}}
+上一轮 SQL：{{previous_sql}}
+上一轮查询数据：{{previous_database_data}}
+
+如果当前工作流任务是 PLOT_ONLY：
+- 不要改变 SQL 语义，不要假设数据已变化。
+- 只根据用户的图表修改要求和已有 database_data 重新输出图表配置。
+- 如果用户只要求换图表类型，应尽量复用上一轮图表中的字段映射，只调整 chart_type。
 
 ---
 

@@ -27,6 +27,35 @@ AGENT_CACHE = {}
 # 全局 ADK DatabaseSessionService（跨请求/重启持久化上下文）
 _db_session_service = None
 
+WORKFLOW_DEFAULT_STATE = {
+    "graph_info": "",
+    "sql_plan": "",
+    "query_result": "",
+    "sql": "",
+    "error": "",
+    "plot_metadata": "",
+    "database_data": "",
+    "plot_data": "",
+    "route_task": "",
+    "route_reason": "",
+    "route_decision": {},
+    "previous_sql": "",
+    "previous_sql_plan": "",
+    "previous_query_result": "",
+    "previous_database_data": "",
+    "previous_plot_metadata": "",
+    "previous_graph_info": "",
+}
+
+
+def _ensure_workflow_state(session):
+    if not session or not hasattr(session, "state"):
+        return
+    if session.state is None:
+        session.state = {}
+    for key, default_value in WORKFLOW_DEFAULT_STATE.items():
+        session.state.setdefault(key, default_value)
+
 
 def _get_db_session_service():
     global _db_session_service
@@ -336,7 +365,9 @@ async def chat_send(payload: ChatSendRequest, request: Request):
                     app_name="sql_query",
                     user_id=uid,
                     session_id=adk_session_id,
+                    state=dict(WORKFLOW_DEFAULT_STATE),
                 )
+            _ensure_workflow_state(session)
 
             run_config = RunConfig()
             run_config.streaming_mode = StreamingMode.SSE
@@ -481,10 +512,23 @@ async def chat_send(payload: ChatSendRequest, request: Request):
                 # ── 实时状态检测：SQL / 数据一旦就绪立即推送 ──
                 if hasattr(event, 'actions') and event.actions and hasattr(event.actions, 'state_delta'):
                     delta = event.actions.state_delta
-                    if not sent_sql and delta.get('sql'):
+                    delta_route_name = None
+                    if delta.get('route_decision'):
+                        route_decision = delta.get('route_decision')
+                        delta_route_name = route_decision.get('route') if isinstance(route_decision, dict) else str(route_decision)
+                        yield _sse({
+                            'type': 'status',
+                            'content': f'route:{delta_route_name}',
+                            'route': route_decision,
+                        })
+                        if delta_route_name == "PLOT_ONLY":
+                            sent_sql = True
+                            sent_data = True
+                    skip_delta_cards = delta_route_name == "PLOT_ONLY"
+                    if not skip_delta_cards and not sent_sql and delta.get('sql'):
                         sent_sql = True
                         yield _sse({'type': 'sql', 'content': delta['sql']})
-                    if not sent_data and (delta.get('database_data') or delta.get('query_result')):
+                    if not skip_delta_cards and not sent_data and (delta.get('database_data') or delta.get('query_result')):
                         sent_data = True
                         dd = delta.get('database_data', '')
                         qr = delta.get('query_result', '')
@@ -508,23 +552,27 @@ async def chat_send(payload: ChatSendRequest, request: Request):
             database_data = final_state.get("database_data", "")
             plot_metadata = final_state.get("plot_metadata", "")
             plot_data = final_state.get("plot_data", "")
+            route_task = final_state.get("route_task", "")
+            skip_sql_data_cards = route_task == "PLOT_ONLY"
 
             # 卡片1: SQL 语句（仅当流式阶段未发送）
-            if sql and not sent_sql:
+            if sql and not sent_sql and not skip_sql_data_cards:
                 yield _sse({'type': 'sql', 'content': sql})
 
             # 数据卡片：优先 database_data（工具直接输出）
-            if not sent_data:
+            if not sent_data and not skip_sql_data_cards:
                 has_data = False
                 if database_data:
                     normalized = _normalize_query_result(database_data)
                     if normalized:
                         yield _sse({'type': 'query_data', 'content': '', 'queryResult': normalized})
                         has_data = True
+                        sent_data = True
                 if not has_data:
                     clean_result = _clean_process_tags(query_result)
                     if clean_result:
                         yield _sse({'type': 'query_result', 'content': clean_result})
+                        sent_data = True
 
             # 卡片3: 图表
             if not sent_plot:
@@ -551,9 +599,9 @@ async def chat_send(payload: ChatSendRequest, request: Request):
 
             # 组装结构化元数据，供历史会话复现卡片渲染
             assistant_metadata = {}
-            if sql:
+            if sql and not skip_sql_data_cards:
                 assistant_metadata['sqlContent'] = sql
-            if sent_data:
+            if sent_data and not skip_sql_data_cards:
                 # 提取最后规范化结果：复用 _normalize_query_result 逻辑
                 normalized_final = None
                 if database_data:
@@ -564,7 +612,9 @@ async def chat_send(payload: ChatSendRequest, request: Request):
                         normalized_final = _normalize_query_result(clean)
                 if normalized_final:
                     assistant_metadata['queryResult'] = normalized_final
-            if not sent_plot:
+            if sent_plot and 'plot_payload' in locals() and plot_payload:
+                assistant_metadata['plotData'] = plot_payload
+            elif not sent_plot:
                 plot_payload = {}
                 if plot_metadata:
                     pm = _parse_json_like(plot_metadata)
@@ -610,7 +660,8 @@ async def chat_send(payload: ChatSendRequest, request: Request):
 
             # 保存最终助手消息（结构化元数据留在 metadata 中，content 保持纯文本用于降级兼容）
             display_text = _clean_process_tags(final_text_accumulated) if final_text_accumulated else ""
-            accumulated_text = "\n".join(filter(None, [display_text or "", sql]))
+            accumulated_sql = "" if skip_sql_data_cards else sql
+            accumulated_text = "\n".join(filter(None, [display_text or "", accumulated_sql]))
             assistant_msg_id = save_message(
                 payload.session_id, "assistant",
                 accumulated_text or "查询完成", "result_card", assistant_metadata

@@ -64,11 +64,23 @@ sql_generate_prompt = """你是一个 MySQL SQL 专家。当前数据库为 MySQ
 
 根据以下信息生成和执行 SQL 查询：
 
+**当前工作流任务：**
+{{route_task}}
+
+**Router 判断原因：**
+{{route_reason}}
+
 **用户问题：**
 （请参考上面用户消息中的当前问题内容）
 
 **SQL 查询方案：**
 {{sql_plan}}
+
+**上一轮 SQL（仅当当前任务为 SQL_REWRITE 时优先参考）：**
+{{previous_sql}}
+
+**上一轮查询结果摘要：**
+{{previous_query_result}}
 
 **图谱知识库信息：**
 {{graph_info}}
@@ -85,10 +97,14 @@ sql_generate_prompt = """你是一个 MySQL SQL 专家。当前数据库为 MySQ
 - 反引号：表名/字段名如有特殊字符或关键字，使用反引号包裹
 
 ## 任务
-1. 根据方案生成 MySQL 兼容的 SQL 查询
-2. 调用 execute_sql_query 工具执行查询
-3. 如果出错（返回 error），分析错误原因并修正 SQL，仅可重试一次
-4. 输出中间过程：生成的 SQL、执行结果、错误信息及修正后的 SQL
+1. 如果当前工作流任务是 FULL_QUERY：根据 SQL 查询方案和图谱知识库生成 MySQL 兼容的 SQL 查询
+2. 如果当前工作流任务是 SQL_REWRITE：基于“上一轮 SQL”和当前用户要求改写 SQL，不要重新规划表结构；除非上一轮 SQL 明显缺失必要字段，否则优先复用原 SQL 的表、JOIN 和字段命名
+3. 绝不能在 SQL_REWRITE 中继续使用已被用户要求移除的时间、筛选、limit、排序、维度或指标
+4. 如果用户要求增删维度/指标，必须同步调整 SELECT、GROUP BY、ORDER BY 和别名
+5. 如果用户要求改 limit 或排序，只修改 LIMIT/ORDER BY，保持其他查询逻辑稳定
+6. 调用 execute_sql_query 工具执行查询
+7. 如果出错（返回 error），分析错误原因并修正 SQL，仅可重试一次
+8. 输出中间过程：生成的 SQL、执行结果、错误信息及修正后的 SQL
 
 输出格式：
 - 成功：输出查询结果
