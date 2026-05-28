@@ -25,6 +25,7 @@ plot_metadata_prompt = """
 
 当前工作流任务：{{route_task}}
 Router 判断原因：{{route_reason}}
+用户专属记忆：{{user_memory}}
 
 当前 SQL：{{sql}}
 当前查询数据：{{database_data}}

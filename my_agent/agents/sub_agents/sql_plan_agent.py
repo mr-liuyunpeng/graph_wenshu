@@ -1,5 +1,8 @@
 # -*- coding: utf-8 -*-
-from typing import Optional, List, Any, AsyncGenerator
+import ast
+import json
+import re
+from typing import Optional, List, Any, AsyncGenerator, Dict
 from google.adk.agents.base_agent import BaseAgentState
 from google.adk.events import Event
 from google.adk.planners import PlanReActPlanner
@@ -55,7 +58,7 @@ class SqlPlanAgent(Agent):
         ):
             async with Aclosing(agent_to_transfer.run_async(ctx)) as agen:
                 async for event in agen:
-                    logger.info(f"[SQL_PLAN_AGENT_END2] {event}")
+                    # logger.info(f"[SQL_PLAN_AGENT_END2] {event}")
                     yield event
 
             ctx.set_agent_state(self.name, end_of_agent=True)
@@ -66,9 +69,10 @@ class SqlPlanAgent(Agent):
         should_pause = False
         async with Aclosing(self._llm_flow.run_async(ctx)) as agen:
             async for event in agen:
-                logger.info(f"[SQL_PLAN_AGENT_END4] {event}")
+                # logger.info(f"[SQL_PLAN_AGENT_END4] {event}")
                 self.__maybe_save_output_to_state(event)
                 self.__save_neo4j_content(event, ctx)
+                await self.__handle_kimi_tool_protocol(event, ctx)
                 yield event
                 if ctx.should_pause_invocation(event):
                     # Do not pause immediately, wait until the long running tool call is
@@ -140,10 +144,149 @@ class SqlPlanAgent(Agent):
                         "tables": (existing.get("tables", []) or []) + (neo4j_content.get("tables", []) or []),
                         "columns": (existing.get("columns", []) or []) + (neo4j_content.get("columns", []) or []),
                         "text_values": (existing.get("text_values", []) or []) + (neo4j_content.get("text_values", []) or []),
+                        "indicators": (existing.get("indicators", []) or []) + (neo4j_content.get("indicators", []) or []),
+                        "sql_examples": (existing.get("sql_examples", []) or []) + (neo4j_content.get("sql_examples", []) or []),
                     }
                     event.actions.state_delta["graph_info"] = sanitize_for_state(merged)
                 else:
                     event.actions.state_delta["graph_info"] = sanitize_for_state(neo4j_content)
+
+    async def __handle_kimi_tool_protocol(self, event: Event, ctx: InvocationContext) -> bool:
+        """Execute Kimi native text tool calls that ADK/LiteLLM did not parse."""
+        if event.author != self.name or not event.is_final_response():
+            return False
+
+        text = self.__event_text(event)
+        if "<|tool_call_argument_begin|>" not in text or "functions." not in text:
+            return False
+
+        calls = self.__extract_kimi_tool_calls(text)
+        if not calls:
+            return False
+
+        handled = False
+        for call in calls:
+            tool = self.__find_tool(call["name"])
+            if not tool or not hasattr(tool, "run_async"):
+                logger.warning(f"[KIMI_TOOL_COMPAT] 未找到工具: {call['name']}")
+                continue
+            try:
+                logger.info(f"[KIMI_TOOL_COMPAT] 手动执行工具: {call['name']} args={call['args']}")
+                result = await tool.run_async(call["args"], ctx)
+                handled = True
+                if isinstance(result, dict):
+                    data = result.get("data")
+                    if data and call["name"] == "semantic_search":
+                        self.__merge_graph_info(ctx, event, data)
+                    event.actions.state_delta["kimi_tool_compat"] = sanitize_for_state({
+                        "tool": call["name"],
+                        "success": result.get("success", True),
+                    })
+            except Exception as e:
+                logger.exception(f"[KIMI_TOOL_COMPAT] 工具执行失败: {call['name']} {e}")
+                event.actions.state_delta["kimi_tool_compat_error"] = str(e)
+
+        if handled:
+            cleaned = self.__strip_kimi_tool_protocol(text)
+            if cleaned:
+                cleaned += "\n\n[兼容层已执行 Kimi 文本工具调用，工具结果已写入 graph_info。]"
+                event.actions.state_delta[self.output_key] = sanitize_for_state(cleaned)
+                if ctx and ctx.session and ctx.session.state is not None:
+                    ctx.session.state[self.output_key] = sanitize_for_state(cleaned)
+        return handled
+
+    def __merge_graph_info(self, ctx: InvocationContext, event: Event, neo4j_content: Dict[str, Any]):
+        existing = ctx.session.state.get("graph_info", {}) if ctx and ctx.session else {}
+        if isinstance(existing, dict) and isinstance(neo4j_content, dict):
+            merged = {
+                "tables": (existing.get("tables", []) or []) + (neo4j_content.get("tables", []) or []),
+                "columns": (existing.get("columns", []) or []) + (neo4j_content.get("columns", []) or []),
+                "text_values": (existing.get("text_values", []) or []) + (neo4j_content.get("text_values", []) or []),
+                "indicators": (existing.get("indicators", []) or []) + (neo4j_content.get("indicators", []) or []),
+                "sql_examples": (existing.get("sql_examples", []) or []) + (neo4j_content.get("sql_examples", []) or []),
+            }
+        else:
+            merged = neo4j_content
+        sanitized = sanitize_for_state(merged)
+        event.actions.state_delta["graph_info"] = sanitized
+        if ctx and ctx.session and ctx.session.state is not None:
+            ctx.session.state["graph_info"] = sanitized
+
+    def __event_text(self, event: Event) -> str:
+        if not event.content or not event.content.parts:
+            return ""
+        return "".join(
+            part.text
+            for part in event.content.parts
+            if getattr(part, "text", None) and not getattr(part, "thought", False)
+        )
+
+    def __find_tool(self, name: str):
+        for tool in getattr(self, "tools", []) or []:
+            if getattr(tool, "name", None) == name:
+                return tool
+        return None
+
+    def __extract_kimi_tool_calls(self, text: str) -> List[Dict[str, Any]]:
+        calls = []
+        pattern = re.compile(
+            r"functions\.([A-Za-z_][A-Za-z0-9_]*)\s*:\s*\d+\s*<\|tool_call_argument_begin\|>",
+            re.MULTILINE,
+        )
+        matches = list(pattern.finditer(text))
+        for idx, match in enumerate(matches):
+            start = match.end()
+            end = matches[idx + 1].start() if idx + 1 < len(matches) else len(text)
+            segment = text[start:end]
+            if "<|tool_call_argument_end|>" in segment:
+                segment = segment.split("<|tool_call_argument_end|>", 1)[0]
+            try:
+                args_text = self.__extract_first_json_object(segment)
+                args = json.loads(args_text)
+            except Exception:
+                try:
+                    args = ast.literal_eval(self.__extract_first_json_object(segment))
+                except Exception as e:
+                    logger.warning(f"[KIMI_TOOL_COMPAT] 参数解析失败: {match.group(1)} {e}")
+                    continue
+            if isinstance(args, dict):
+                calls.append({"name": match.group(1), "args": args})
+        return calls
+
+    def __extract_first_json_object(self, text: str) -> str:
+        start = text.find("{")
+        if start < 0:
+            raise ValueError("No JSON object found")
+        depth = 0
+        in_string = False
+        escape = False
+        for pos in range(start, len(text)):
+            char = text[pos]
+            if in_string:
+                if escape:
+                    escape = False
+                elif char == "\\":
+                    escape = True
+                elif char == '"':
+                    in_string = False
+                continue
+            if char == '"':
+                in_string = True
+            elif char == "{":
+                depth += 1
+            elif char == "}":
+                depth -= 1
+                if depth == 0:
+                    return text[start:pos + 1]
+        raise ValueError("Unclosed JSON object")
+
+    def __strip_kimi_tool_protocol(self, text: str) -> str:
+        pattern = re.compile(
+            r"(?:/\*ACTION\*/\s*)?functions\.[A-Za-z_][A-Za-z0-9_]*\s*:\s*\d+\s*"
+            r"<\|tool_call_argument_begin\|>.*?(?:<\|tool_call_argument_end\|>)?(?=(?:/\*[A-Z_]+\*/)|$)",
+            re.DOTALL,
+        )
+        return pattern.sub("", text).strip()
 
 
 def getSqlPlanAgent(llm_config, tools):

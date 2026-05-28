@@ -16,7 +16,8 @@ from api.models import ChatSendRequest, ApiResponse
 from api.db import (
     create_conversation, get_conversations, get_messages,
     save_message, update_conversation_title, update_message_feedback,
-    increment_query_count, record_feedback,
+    increment_query_count, record_feedback, build_user_memory_summary,
+    record_profile_signal, get_user_config,
 )
 from api.deps import get_llm_config, get_current_user_id
 
@@ -45,6 +46,8 @@ WORKFLOW_DEFAULT_STATE = {
     "previous_database_data": "",
     "previous_plot_metadata": "",
     "previous_graph_info": "",
+    "user_memory": "",
+    "user_id": "",
 }
 
 
@@ -55,6 +58,7 @@ def _ensure_workflow_state(session):
         session.state = {}
     for key, default_value in WORKFLOW_DEFAULT_STATE.items():
         session.state.setdefault(key, default_value)
+    session.state.pop("embedding_config", None)
 
 
 def _get_db_session_service():
@@ -212,6 +216,59 @@ def _query_result_to_markdown(result):
     return "\n".join(lines)
 
 
+def _extract_profile_signals(final_state: dict) -> dict:
+    graph_info = _parse_json_like(final_state.get("graph_info", "")) or {}
+    if not isinstance(graph_info, dict):
+        graph_info = {}
+
+    table_names = set()
+    for table in graph_info.get("tables") or []:
+        if isinstance(table, dict) and table.get("table_name"):
+            table_names.add(table["table_name"])
+    for column in graph_info.get("columns") or []:
+        if isinstance(column, dict) and column.get("table_name"):
+            table_names.add(column["table_name"])
+
+    indicators = [
+        item.get("name")
+        for item in (graph_info.get("indicators") or [])
+        if isinstance(item, dict) and item.get("name")
+    ]
+
+    dimensions = []
+    plot_metadata = _parse_json_like(final_state.get("plot_metadata", "")) or {}
+    if isinstance(plot_metadata, dict):
+        for key in ("x_axis", "xAxis", "group_axis", "groupAxis"):
+            value = plot_metadata.get(key)
+            if value:
+                dimensions.append(str(value))
+
+    query_text = ""
+    try:
+        for value in [
+            final_state.get("route_reason", ""),
+            final_state.get("sql_plan", ""),
+            final_state.get("query_result", ""),
+        ]:
+            if value:
+                query_text += f" {value}"
+    except Exception:
+        pass
+
+    query_period = None
+    period_match = re.search(r"(20\d{2}(?:年|[-/])?\s*(?:Q[1-4]|第[一二三四]季度|[01]?\d月)?)", query_text)
+    if period_match:
+        query_period = period_match.group(1).strip()
+
+    return {
+        "tables": list(table_names),
+        "indicators": indicators,
+        "dimensions": dimensions,
+        "query_period": query_period,
+        "error_type": "SQL执行错误" if final_state.get("error") else None,
+    }
+
+
 def _get_or_create_agent(llm_config: dict = None):
     from agents.sql_agent import SQLGenerateSearchAgent
     from tools.database_tool import DatabaseConnector
@@ -283,7 +340,7 @@ async def chat_messages(session_id: str):
 @router.post("/send")
 async def chat_send(payload: ChatSendRequest, request: Request):
     uid = get_current_user_id(request)
-    user_config = {}
+    user_config = get_user_config(uid)
     llm_config = get_llm_config(user_config)
 
     save_message(payload.session_id, "user", payload.query, "text")
@@ -317,10 +374,20 @@ async def chat_send(payload: ChatSendRequest, request: Request):
                 return tc
             return _sse({'type': 'tool_panel', 'tools': [_fmt_tool(t) for t in tool_calls]})
 
+        def _normalize_tool_name(tool_name: str):
+            name = str(tool_name or "")
+            if name.startswith("functions."):
+                name = name[len("functions."):]
+            parts = [part for part in name.split(".") if part]
+            if len(parts) >= 2 and parts[-1] == parts[-2]:
+                return parts[-1]
+            return name
+
         def _find_running_tool(tool_name: str):
             """找到最后一个运行中的指定工具"""
+            normalized = _normalize_tool_name(tool_name)
             for tc in reversed(tool_calls):
-                if tc.get('status') == 'running' and tc.get('name') == tool_name:
+                if tc.get('status') == 'running' and _normalize_tool_name(tc.get('name')) == normalized:
                     return tc
             return None
 
@@ -333,8 +400,55 @@ async def chat_send(payload: ChatSendRequest, request: Request):
                 if result is not None:
                     tc['result'] = result
                 return True
+            return False
             # 未找到对应 running 工具 → 补偿性追加记录
             return False
+
+        def _parse_tool_response(fr):
+            resp_data = None
+            success = True
+            try:
+                raw = getattr(fr, 'response', None)
+                if isinstance(raw, dict):
+                    success = raw.get('success', True) is not False and not raw.get('error')
+                    resp_data = raw.get('data') or raw.get('display_text') or raw.get('error') or str(raw)[:300]
+                elif isinstance(raw, str):
+                    try:
+                        d = json.loads(raw)
+                        success = d.get('success', True) is not False and not d.get('error')
+                        resp_data = d.get('data') or d.get('display_text') or d.get('error') or str(d)[:300]
+                    except Exception:
+                        resp_data = raw[:300]
+                else:
+                    resp_data = str(raw)[:300] if raw is not None else ''
+            except Exception as resp_err:
+                success = False
+                resp_data = f"解析失败: {resp_err}"
+            return success, resp_data
+
+        def _upsert_tool_done(tool_name: str, *, success: bool = True, result=None):
+            found = _mark_tool_done(tool_name, success=success, result=result)
+            if not found:
+                nonlocal tool_id_counter
+                tool_id_counter += 1
+                tool_calls.append({
+                    'id': f'tool_{tool_id_counter}',
+                    'name': _normalize_tool_name(tool_name),
+                    'status': 'completed' if success else 'failed',
+                    'startTime': time.time(),
+                    'endTime': time.time(),
+                    'result': result,
+                })
+
+        def _finish_running_tools(*, success: bool = True, result: str = "调用结束"):
+            changed = False
+            for tc in tool_calls:
+                if tc.get('status') == 'running':
+                    tc['status'] = 'completed' if success else 'failed'
+                    tc['endTime'] = time.time()
+                    tc['result'] = result
+                    changed = True
+            return changed
 
         yield _sse({'type': 'status', 'content': 'started'})
 
@@ -368,6 +482,8 @@ async def chat_send(payload: ChatSendRequest, request: Request):
                     state=dict(WORKFLOW_DEFAULT_STATE),
                 )
             _ensure_workflow_state(session)
+            session.state["user_id"] = uid
+            session.state["user_memory"] = build_user_memory_summary(user_id=uid)
 
             run_config = RunConfig()
             run_config.streaming_mode = StreamingMode.SSE
@@ -378,6 +494,7 @@ async def chat_send(payload: ChatSendRequest, request: Request):
                 run_config=run_config
             ):
                 author = getattr(event, 'author', '')
+                handled_tool_responses = set()
 
                 if hasattr(event, 'content') and event.content and event.content.parts:
                     for part in event.content.parts:
@@ -396,10 +513,23 @@ async def chat_send(payload: ChatSendRequest, request: Request):
                             yield _sse({'type': 'tool_call', 'content': fc.name, 'args': fc.args})
                             yield _tool_panel_update()
                             continue
+                        if hasattr(part, 'function_response') and part.function_response:
+                            fr = part.function_response
+                            tool_name = getattr(fr, 'name', '')
+                            success, resp_data = _parse_tool_response(fr)
+                            _upsert_tool_done(tool_name, success=success, result=resp_data)
+                            handled_tool_responses.add(_normalize_tool_name(tool_name))
+                            yield _sse({
+                                'type': 'tool_result',
+                                'content': f'{tool_name} {"完成" if success else "失败"}',
+                                'tool': tool_name,
+                                'data': resp_data,
+                            })
+                            yield _tool_panel_update()
+                            continue
                         # ── 思考过程 ──
                         if hasattr(part, 'text') and part.text and event.partial is True:
                             try:
-                                print(f"=========={author}============: {part.text}")
                                 if author == 'PlotGenerator':
                                     continue
                                 text = part.text
@@ -466,6 +596,8 @@ async def chat_send(payload: ChatSendRequest, request: Request):
                 if hasattr(event, 'function_response') and event.function_response:
                     fr = event.function_response
                     tool_name = getattr(fr, 'name', '')
+                    if _normalize_tool_name(tool_name) in handled_tool_responses:
+                        continue
 
                     # ── 解析工具返回值 ──
                     resp_data = None
@@ -513,6 +645,19 @@ async def chat_send(payload: ChatSendRequest, request: Request):
                 if hasattr(event, 'actions') and event.actions and hasattr(event.actions, 'state_delta'):
                     delta = event.actions.state_delta
                     delta_route_name = None
+                    if isinstance(delta.get('kimi_tool_compat'), dict):
+                        compat = delta.get('kimi_tool_compat') or {}
+                        tool_name = compat.get('tool') or 'tool'
+                        success = compat.get('success', True) is not False
+                        _upsert_tool_done(
+                            tool_name,
+                            success=success,
+                            result='兼容层执行完成' if success else delta.get('kimi_tool_compat_error', '兼容层执行失败'),
+                        )
+                        yield _tool_panel_update()
+                    if delta.get('kimi_tool_compat_error'):
+                        _upsert_tool_done('tool', success=False, result=delta.get('kimi_tool_compat_error'))
+                        yield _tool_panel_update()
                     if delta.get('route_decision'):
                         route_decision = delta.get('route_decision')
                         delta_route_name = route_decision.get('route') if isinstance(route_decision, dict) else str(route_decision)
@@ -547,6 +692,14 @@ async def chat_send(payload: ChatSendRequest, request: Request):
             )
             final_state = final_session.state if final_session else {}
 
+            if tool_calls and any(tc.get('status') == 'running' for tc in tool_calls):
+                finish_success = not bool(final_state.get("error"))
+                _finish_running_tools(
+                    success=finish_success,
+                    result="调用结束" if finish_success else str(final_state.get("error")),
+                )
+                yield _tool_panel_update()
+
             sql = final_state.get("sql", "")
             query_result = final_state.get("query_result", "")
             database_data = final_state.get("database_data", "")
@@ -554,6 +707,11 @@ async def chat_send(payload: ChatSendRequest, request: Request):
             plot_data = final_state.get("plot_data", "")
             route_task = final_state.get("route_task", "")
             skip_sql_data_cards = route_task == "PLOT_ONLY"
+
+            try:
+                record_profile_signal(uid, **_extract_profile_signals(final_state))
+            except Exception:
+                traceback.print_exc()
 
             # 卡片1: SQL 语句（仅当流式阶段未发送）
             if sql and not sent_sql and not skip_sql_data_cards:

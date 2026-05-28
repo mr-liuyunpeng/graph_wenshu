@@ -70,6 +70,9 @@ sql_generate_prompt = """你是一个 MySQL SQL 专家。当前数据库为 MySQ
 **Router 判断原因：**
 {{route_reason}}
 
+**用户专属记忆：**
+{{user_memory}}
+
 **用户问题：**
 （请参考上面用户消息中的当前问题内容）
 
@@ -84,6 +87,11 @@ sql_generate_prompt = """你是一个 MySQL SQL 专家。当前数据库为 MySQ
 
 **图谱知识库信息：**
 {{graph_info}}
+
+图谱知识库信息中可能包含：
+- tables / columns / text_values：数据库结构和值
+- indicators：用户在知识管理中确认保存到 Neo4j 的指标口径
+- sql_examples：用户在知识管理中确认保存到 Neo4j 的 Query+SQL 示例
 
 **数据库类型：MySQL（严格使用 MySQL 语法）**
 
@@ -102,9 +110,12 @@ sql_generate_prompt = """你是一个 MySQL SQL 专家。当前数据库为 MySQ
 3. 绝不能在 SQL_REWRITE 中继续使用已被用户要求移除的时间、筛选、limit、排序、维度或指标
 4. 如果用户要求增删维度/指标，必须同步调整 SELECT、GROUP BY、ORDER BY 和别名
 5. 如果用户要求改 limit 或排序，只修改 LIMIT/ORDER BY，保持其他查询逻辑稳定
-6. 调用 execute_sql_query 工具执行查询
-7. 如果出错（返回 error），分析错误原因并修正 SQL，仅可重试一次
-8. 输出中间过程：生成的 SQL、执行结果、错误信息及修正后的 SQL
+6. 如果 graph_info.indicators 中存在高相关指标，必须优先采用其 formula 和描述作为计算口径
+7. 如果 graph_info.sql_examples 中存在高相关示例，应复用其 SQL 结构并按当前问题调整条件
+8. 如果用户专属记忆中有默认口径、区域、时间、排序或图表偏好，在当前问题未明确覆盖时应采用
+9. 调用 execute_sql_query 工具执行查询
+10. 如果出错（返回 error），分析错误原因并修正 SQL，仅可重试一次
+11. 输出中间过程：生成的 SQL、执行结果、错误信息及修正后的 SQL
 
 输出格式：
 - 成功：输出查询结果

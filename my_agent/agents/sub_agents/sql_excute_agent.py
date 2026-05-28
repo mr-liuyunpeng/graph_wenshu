@@ -1,5 +1,8 @@
 # -*- coding: utf-8 -*-
+import ast
+import json
 import os
+import re
 import sys
 from typing import Any, AsyncGenerator, Dict, Optional
 
@@ -21,6 +24,120 @@ from utility import logger
 from utility.utility import sanitize_for_state
 
 
+def _event_text(event: Event) -> str:
+    if not event.content or not event.content.parts:
+        return ""
+    return "".join(
+        part.text
+        for part in event.content.parts
+        if getattr(part, "text", None) and not getattr(part, "thought", False)
+    )
+
+
+def _extract_first_json_object(text: str) -> str:
+    start = text.find("{")
+    if start < 0:
+        raise ValueError("No JSON object found")
+    depth = 0
+    in_string = False
+    escape = False
+    for pos in range(start, len(text)):
+        char = text[pos]
+        if in_string:
+            if escape:
+                escape = False
+            elif char == "\\":
+                escape = True
+            elif char == '"':
+                in_string = False
+            continue
+        if char == '"':
+            in_string = True
+        elif char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start:pos + 1]
+    raise ValueError("Unclosed JSON object")
+
+
+def _extract_sql_from_kimi_protocol(text: str) -> Optional[str]:
+    pattern = re.compile(
+        r"functions\.execute_sql_query\s*:\s*\d+\s*<\|tool_call_argument_begin\|>",
+        re.MULTILINE,
+    )
+    match = pattern.search(text)
+    if not match:
+        return None
+    segment = text[match.end():]
+    if "<|tool_call_argument_end|>" in segment:
+        segment = segment.split("<|tool_call_argument_end|>", 1)[0]
+    try:
+        payload = json.loads(_extract_first_json_object(segment))
+    except Exception:
+        try:
+            payload = ast.literal_eval(_extract_first_json_object(segment))
+        except Exception as e:
+            logger.warning(f"[KIMI_TOOL_COMPAT] SQL 参数解析失败: {e}")
+            return None
+    if isinstance(payload, dict):
+        sql = payload.get("sql")
+        return str(sql).strip() if sql else None
+    return None
+
+
+def _extract_sql_from_python_style(text: str) -> Optional[str]:
+    pattern = re.compile(
+        r"execute_sql_query(?:\.execute_sql_query)?\s*\(\s*sql\s*=\s*([\"'])(.*?)\1\s*\)",
+        re.DOTALL,
+    )
+    match = pattern.search(text)
+    if match:
+        return match.group(2).strip()
+    return None
+
+
+async def _handle_text_tool_protocol(agent, event: Event, ctx: InvocationContext) -> bool:
+    if event.author != agent.name or not event.is_final_response():
+        return False
+    text = _event_text(event)
+    if not text:
+        return False
+
+    sql = _extract_sql_from_kimi_protocol(text) or _extract_sql_from_python_style(text)
+    if not sql:
+        return False
+
+    try:
+        logger.info(f"[KIMI_TOOL_COMPAT] 手动执行 SQL 工具: {sql}")
+        result = agent.execute_sql_tool(sql=sql, tool_context=ctx)
+        event.actions.state_delta = event.actions.state_delta or {}
+        event.actions.state_delta["sql"] = sql
+        if result.get("error"):
+            event.actions.state_delta["error"] = result.get("error")
+            if ctx and ctx.session and ctx.session.state is not None:
+                ctx.session.state["sql"] = sql
+                ctx.session.state["error"] = result.get("error")
+        else:
+            data = sanitize_for_state(result.get("data"))
+            event.actions.escalate = True
+            event.actions.state_delta["database_data"] = data
+            if ctx and ctx.session and ctx.session.state is not None:
+                ctx.session.state["sql"] = sql
+                ctx.session.state["database_data"] = data
+        event.actions.state_delta["kimi_tool_compat"] = {
+            "tool": "execute_sql_query",
+            "success": not bool(result.get("error")),
+        }
+        return True
+    except Exception as e:
+        logger.exception(f"[KIMI_TOOL_COMPAT] SQL 工具执行失败: {e}")
+        event.actions.state_delta = event.actions.state_delta or {}
+        event.actions.state_delta["error"] = str(e)
+        return False
+
+
 # ============================================================
 # 自定义 SQL 执行智能体
 # ============================================================
@@ -40,6 +157,7 @@ class SQLExecutorAgent(BaseAgent):
     neo4j_connector: Optional[Neo4jConnector] = None
     llm_config: Optional[Dict[str, Any]] = None
     llm_agent: Optional[LlmAgent] = None
+    execute_sql_tool: Optional[Any] = None
 
     def __init__(
             self,
@@ -75,12 +193,13 @@ class SQLExecutorAgent(BaseAgent):
 
         # 然后设置字段（使用 Pydantic 的 model_set）
         self.model_fields_set.update({
-            'db_connector', 'neo4j_connector', 'model', 'llm_config', 'llm_agent'
+            'db_connector', 'neo4j_connector', 'model', 'llm_config', 'llm_agent', 'execute_sql_tool'
         })
         self.db_connector = db_connector
         self.neo4j_connector = neo4j_connector
         self.llm_config = llm_config
         self.llm_agent = llm_agent
+        self.execute_sql_tool = execute_sql_tool
 
     @override
     async def _run_async_impl(
@@ -124,6 +243,7 @@ class SQLExecutorAgent(BaseAgent):
                         event.actions.state_delta = sanitize_for_state({"database_data": part.function_response.response.get("data")})
                     else:
                         event.actions.state_delta = sanitize_for_state({"error": part.function_response.response.get("error")})
+            await _handle_text_tool_protocol(self, event, ctx)
             yield event
 
         logger.info(f"[SQL_EXECUTOR_END] {self.name} 智能体执行完成，共处理 {event_count} 个事件")

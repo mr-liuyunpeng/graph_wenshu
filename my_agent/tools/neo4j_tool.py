@@ -25,8 +25,6 @@ DEFAULT_NEO4J_DATABASE = setting.DEFAULT_NEO4J_DATABASE
 DEFAULT_NEO4J_POOL_SIZE = setting.DEFAULT_NEO4J_POOL_SIZE
 DEFAULT_VECTOR_DIMENSION = setting.DEFAULT_VECTOR_DIMENSION
 DEFAULT_SIMILARITY_FUNCTION = setting.DEFAULT_SIMILARITY_FUNCTION
-DEFAULT_EMBEDDING_BASE_URL = setting.DEFAULT_EMBEDDING_BASE_URL
-DEFAULT_EMBEDDING_MODEL = setting.DEFAULT_EMBEDDING_MODEL
 
 @dataclass
 class NodeData:
@@ -626,6 +624,62 @@ class Neo4jConnector:
             "top_k": top_k,
         })
 
+    def semantic_search_indicators_with_related(
+        self,
+        query_vector: List[float],
+        top_k: int = 5,
+    ) -> List[Dict[str, Any]]:
+        """语义搜索业务指标，并返回关联字段。"""
+        query = """
+        CALL db.index.vector.queryNodes('indicator_embedding', $top_k, $query_vector)
+        YIELD node as i, score
+        OPTIONAL MATCH (i)-[:USES_COLUMN]->(c:Column)
+        WITH i, score, collect(DISTINCT {
+            tableName: c.table,
+            columnName: c.name,
+            type: c.type,
+            description: c.description
+        }) as related_columns
+        RETURN i.name as name,
+               i.description as description,
+               i.formula as formula,
+               score,
+               related_columns
+        ORDER BY score DESC
+        """
+        return self.execute_query(query, {
+            "query_vector": query_vector,
+            "top_k": top_k,
+        })
+
+    def semantic_search_sql_examples_with_related(
+        self,
+        query_vector: List[float],
+        top_k: int = 5,
+    ) -> List[Dict[str, Any]]:
+        """语义搜索 Query+SQL 示例，并返回关联字段。"""
+        query = """
+        CALL db.index.vector.queryNodes('sql_embedding', $top_k, $query_vector)
+        YIELD node as s, score
+        OPTIONAL MATCH (s)-[:USES_COLUMN]->(c:Column)
+        WITH s, score, collect(DISTINCT {
+            tableName: c.table,
+            columnName: c.name,
+            type: c.type,
+            description: c.description
+        }) as related_columns
+        RETURN s.question as question,
+               s.sql as sql,
+               s.description as description,
+               score,
+               related_columns
+        ORDER BY score DESC
+        """
+        return self.execute_query(query, {
+            "query_vector": query_vector,
+            "top_k": top_k,
+        })
+
     # ============================================================
     # 全文搜索方法（与向量搜索配合构成混合检索）
     # ============================================================
@@ -728,6 +782,64 @@ class Neo4jConnector:
             "top_k": top_k,
         })
 
+    def fulltext_search_indicators_with_related(
+        self,
+        query_text: str,
+        top_k: int = 5,
+    ) -> List[Dict[str, Any]]:
+        """全文搜索业务指标，并返回关联字段。"""
+        query = """
+        CALL db.index.fulltext.queryNodes('indicator_fts', $query_text)
+        YIELD node as i, score
+        OPTIONAL MATCH (i)-[:USES_COLUMN]->(c:Column)
+        WITH i, score, collect(DISTINCT {
+            tableName: c.table,
+            columnName: c.name,
+            type: c.type,
+            description: c.description
+        }) as related_columns
+        RETURN i.name as name,
+               i.description as description,
+               i.formula as formula,
+               score,
+               related_columns
+        ORDER BY score DESC
+        LIMIT $top_k
+        """
+        return self.execute_query(query, {
+            "query_text": query_text,
+            "top_k": top_k,
+        })
+
+    def fulltext_search_sql_examples_with_related(
+        self,
+        query_text: str,
+        top_k: int = 5,
+    ) -> List[Dict[str, Any]]:
+        """全文搜索 Query+SQL 示例，并返回关联字段。"""
+        query = """
+        CALL db.index.fulltext.queryNodes('sql_example_fts', $query_text)
+        YIELD node as s, score
+        OPTIONAL MATCH (s)-[:USES_COLUMN]->(c:Column)
+        WITH s, score, collect(DISTINCT {
+            tableName: c.table,
+            columnName: c.name,
+            type: c.type,
+            description: c.description
+        }) as related_columns
+        RETURN s.question as question,
+               s.sql as sql,
+               s.description as description,
+               score,
+               related_columns
+        ORDER BY score DESC
+        LIMIT $top_k
+        """
+        return self.execute_query(query, {
+            "query_text": query_text,
+            "top_k": top_k,
+        })
+
     def semantic_search_date_values_with_related(
         self,
         query_vector: List[float],
@@ -781,7 +893,7 @@ class Neo4jConnector:
         
         Args:
             query_vector: 查询向量
-            search_type: 搜索类型 (all, table, column, value)
+            search_type: 搜索类型 (all, table, column, value, indicator, sql)
             top_k: 每种类型返回数量
             
         Returns:
@@ -901,6 +1013,28 @@ class Neo4jConnector:
                     results["text_values"] = self._rrf_fusion(vector_values, fts_values, top_k)
                 except Exception:
                     results["text_values"] = vector_values[:top_k]
+            except Exception:
+                pass
+
+        if search_type in ["all", "indicator"]:
+            try:
+                vector_indicators = self.semantic_search_indicators_with_related(query_vector, fetch_k)
+                try:
+                    fts_indicators = self.fulltext_search_indicators_with_related(query_text, fetch_k)
+                    results["indicators"] = self._rrf_fusion(vector_indicators, fts_indicators, top_k)
+                except Exception:
+                    results["indicators"] = vector_indicators[:top_k]
+            except Exception:
+                pass
+
+        if search_type in ["all", "sql", "fewshot"]:
+            try:
+                vector_sql_examples = self.semantic_search_sql_examples_with_related(query_vector, fetch_k)
+                try:
+                    fts_sql_examples = self.fulltext_search_sql_examples_with_related(query_text, fetch_k)
+                    results["sql_examples"] = self._rrf_fusion(vector_sql_examples, fts_sql_examples, top_k)
+                except Exception:
+                    results["sql_examples"] = vector_sql_examples[:top_k]
             except Exception:
                 pass
 
@@ -1086,6 +1220,8 @@ class Neo4jConnector:
             ("table_fts", "Table", ["name", "description"]),
             ("column_fts", "Column", ["name", "description"]),
             ("text_value_fts", "TextValue", ["value"]),
+            ("indicator_fts", "Indicator", ["name", "description", "formula"]),
+            ("sql_example_fts", "SQLExample", ["question", "description", "sql"]),
         ]
         results = {}
         for index_name, label, properties in indexes:
@@ -1672,10 +1808,12 @@ class SemanticSearchTool(BaseTool):
 
 参数说明：
 - query: 搜索查询文本（必填）
-- search_type: 搜索类型，可选 'all'(默认), 'table', 'column', 'value'
+- search_type: 搜索类型，可选 'all'(默认), 'table', 'column', 'value', 'indicator', 'sql'
   - 'table': 仅搜索表和一跳关联表
   - 'column': 搜索字段及其所属表和一跳关联表
   - 'value': 搜索文本值和关联字段、表及一跳关联表
+  - 'indicator': 搜索已配置的业务指标
+  - 'sql': 搜索已配置的 Query+SQL 示例
   - 'all': 同时搜索以上所有类型
 - top_k: 每种类型返回的最大数量（默认3，可调整范围1-10）
             """.strip(),
@@ -1692,6 +1830,7 @@ class SemanticSearchTool(BaseTool):
             import asyncio
             import sys
             import os
+            import traceback
 
             # 添加项目路径以导入必要的模块
             sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -1700,10 +1839,17 @@ class SemanticSearchTool(BaseTool):
             top_k = args.get("top_k", 3)
             search_type = args.get("search_type", "all")
             # 验证 search_type 参数
-            if search_type not in ("all", "table", "column", "value"):
+            if search_type not in ("all", "table", "column", "value", "indicator", "sql", "fewshot"):
                 search_type = "all"
-            self.neo4j = Neo4jConnector()
-            self.neo4j.connect()
+            try:
+                self.neo4j = Neo4jConnector()
+                self.neo4j.connect()
+            except Exception:
+                traceback.print_exc()
+                return self._create_tool_result(
+                    success=False,
+                    error=f"Neo4j 连接失败: {traceback.format_exc()}"
+                )
             if not query:
                 return self._create_tool_result(
                     success=False,
@@ -1711,15 +1857,34 @@ class SemanticSearchTool(BaseTool):
                 )
 
             # 导入必要的模块
-            from tools.embedding_tool import EmbeddingService
-            from config.conf import setting
+            try:
+                from api.db import get_user_config
+                from api.deps import get_embedding_service
+            except Exception:
+                traceback.print_exc()
+                return self._create_tool_result(
+                    success=False,
+                    error=f"导入模块失败: {traceback.format_exc()}"
+                )
+
+            user_id = "default"
+            try:
+                if tool_context and getattr(tool_context, "session", None):
+                    user_id = (tool_context.session.state or {}).get("user_id") or user_id
+            except Exception:
+                traceback.print_exc()
+                user_id = "default"
 
             # 创建 embedding 服务
-            embedding_config = {
-                "base_url": DEFAULT_EMBEDDING_BASE_URL,
-                "model": DEFAULT_EMBEDDING_MODEL,
-            }
-            embedding_service = EmbeddingService(embedding_config)
+            try:
+                user_config = get_user_config(user_id)
+                embedding_service = get_embedding_service(user_config.get("embedding"))
+            except Exception:
+                traceback.print_exc()
+                return self._create_tool_result(
+                    success=False,
+                    error=f"创建 embedding 服务失败: {traceback.format_exc()}"
+                )
 
             # 将用户问题向量化
             try:
@@ -1728,29 +1893,53 @@ class SemanticSearchTool(BaseTool):
                 logger.info(f"[DEBUG] 获取到的向量长度: {len(embedding)}")
             except RuntimeError:
                 # 如果事件循环已经在运行，使用线程池
-                import concurrent.futures
-                with concurrent.futures.ThreadPoolExecutor() as executor:
-                    future = executor.submit(asyncio.run, embedding_service.embed_text(query))
-                    embedding = future.result()
+                try:
+                    import concurrent.futures
+                    with concurrent.futures.ThreadPoolExecutor() as executor:
+                        future = executor.submit(asyncio.run, embedding_service.embed_text(query))
+                        embedding = future.result()
+                except Exception:
+                    traceback.print_exc()
+                    return self._create_tool_result(
+                        success=False,
+                        error=f"向量化查询失败: {traceback.format_exc()}"
+                    )
+            except Exception:
+                traceback.print_exc()
+                return self._create_tool_result(
+                    success=False,
+                    error=f"向量化查询失败: {traceback.format_exc()}"
+                )
 
             # 混合检索：向量检索 + 全文检索，使用 RRF 融合结果
-            results = self.neo4j.hybrid_semantic_search_all_with_related(
-                query_text=query, query_vector=embedding, search_type=search_type, top_k=top_k
-            )
+            try:
+                results = self.neo4j.hybrid_semantic_search_all_with_related(
+                    query_text=query, query_vector=embedding, search_type=search_type, top_k=top_k
+                )
+            except Exception:
+                traceback.print_exc()
+                return self._create_tool_result(
+                    success=False,
+                    error=f"混合检索失败: {traceback.format_exc()}"
+                )
             self.neo4j.disconnect()
             tables = results.get("tables", [])
             columns = results.get("columns", [])
             text_values = results.get("text_values", [])
+            indicators = results.get("indicators", [])
+            sql_examples = results.get("sql_examples", [])
 
             # 如果没有任何匹配结果，返回警告而不是错误
-            if not tables and not columns and not text_values:
+            if not tables and not columns and not text_values and not indicators and not sql_examples:
                 return self._create_tool_result(
                     success=False,
-                    error="未在知识图谱中找到匹配的表、字段或值。请先执行 'learn' 命令学习数据库结构，或者提供更详细的查询描述。",
+                    error="未在知识图谱中找到匹配的表、字段、值、指标或示例。请先同步数据库结构或维护知识库。",
                     data={
                         "tables": [],
                         "columns": [],
-                        "text_values": []
+                        "text_values": [],
+                        "indicators": [],
+                        "sql_examples": [],
                     }
                 )
 
@@ -1803,6 +1992,8 @@ class SemanticSearchTool(BaseTool):
                 "tables": tables,
                 "columns": columns,
                 "text_values": text_values,
+                "indicators": indicators,
+                "sql_examples": sql_examples,
             }
             # 构建包含字段类型的 display_text，帮助 LLM 理解结果
             display_parts = []
@@ -1828,7 +2019,24 @@ class SemanticSearchTool(BaseTool):
                     tn = v.get("table_name", "?")
                     val_details.append(f"{tn}.{cn}='{tv}'")
                 display_parts.append(f"值({len(text_values)}): {'; '.join(val_details)}")
-            display_text = "语义搜索完成。\n" + "\n".join(display_parts) if display_parts else f"语义搜索完成，找到 {len(tables)} 个表、{len(columns)} 个字段、{len(text_values)} 个值"
+            if indicators:
+                indicator_details = []
+                for i in indicators:
+                    name = i.get("name", "?")
+                    formula = i.get("formula", "")
+                    indicator_details.append(f"{name}: {formula[:80]}")
+                display_parts.append(f"指标({len(indicators)}): {'; '.join(indicator_details)}")
+            if sql_examples:
+                sql_details = []
+                for s in sql_examples:
+                    question = s.get("question", "?")
+                    sql = s.get("sql", "")
+                    sql_details.append(f"{question} -> {sql[:120]}")
+                display_parts.append(f"示例({len(sql_examples)}): {'; '.join(sql_details)}")
+            display_text = "语义搜索完成。\n" + "\n".join(display_parts) if display_parts else (
+                f"语义搜索完成，找到 {len(tables)} 个表、{len(columns)} 个字段、"
+                f"{len(text_values)} 个值、{len(indicators)} 个指标、{len(sql_examples)} 个示例"
+            )
 
             return self._create_tool_result(
                 success=True,
@@ -1861,8 +2069,8 @@ class SemanticSearchTool(BaseTool):
                     },
                     "search_type": {
                         "type": "string",
-                        "description": "搜索类型：'all'(默认综合搜索), 'table'(仅搜索表), 'column'(仅搜索字段), 'value'(仅搜索文本值)。当需要定向补充特定类型的信息时使用。",
-                        "enum": ["all", "table", "column", "value"],
+                        "description": "搜索类型：'all'(默认综合搜索), 'table'(仅搜索表), 'column'(仅搜索字段), 'value'(仅搜索文本值), 'indicator'(指标), 'sql'(Query+SQL示例)。当需要定向补充特定类型的信息时使用。",
+                        "enum": ["all", "table", "column", "value", "indicator", "sql"],
                     },
                     "top_k": {
                         "type": "integer",

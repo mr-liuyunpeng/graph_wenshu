@@ -58,7 +58,12 @@ def get_embedding_service(config: dict = None):
         "dimension": setting.DEFAULT_EMBEDDING_DIMENSION,
     }
     if config:
-        cfg.update(config)
+        cfg.update({
+            "base_url": config.get("base_url") or config.get("baseUrl") or cfg["base_url"],
+            "model": config.get("model") or cfg["model"],
+            "api_key": config.get("api_key") or config.get("apiKey") or cfg["api_key"],
+            "dimension": config.get("dimension") or cfg["dimension"],
+        })
     return EmbeddingService(cfg)
 
 
@@ -67,8 +72,8 @@ def get_llm_config(user_config: dict = None) -> dict:
         llm = user_config["llm"]
         return {
             "model": llm.get("model", setting.DEFAULT_MODEL),
-            "base_url": llm.get("base_url", setting.LLM_BASE_URL),
-            "api_key": llm.get("api_key", setting.DEFAULT_LLM_API_KEY),
+            "base_url": llm.get("base_url") or llm.get("baseUrl", setting.LLM_BASE_URL),
+            "api_key": llm.get("api_key") or llm.get("apiKey", setting.DEFAULT_LLM_API_KEY),
         }
     return {
         "model": setting.DEFAULT_MODEL,

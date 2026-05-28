@@ -43,6 +43,7 @@ class IndicatorCreate(BaseModel):
     name: str
     description: str
     formula: str
+    source: Optional[str] = "manual"
 
 
 class IndicatorUpdate(BaseModel):
@@ -54,11 +55,41 @@ class IndicatorUpdate(BaseModel):
 class FewShotCreate(BaseModel):
     question: str
     sql: str
+    description: Optional[str] = None
+    source: Optional[str] = "manual"
 
 
 class FewShotUpdate(BaseModel):
     question: Optional[str] = None
     sql: Optional[str] = None
+    description: Optional[str] = None
+
+
+class KnowledgeExtractRequest(BaseModel):
+    source: str = Field(default="latest")  # latest | session | manual
+    session_id: Optional[str] = None
+    text: Optional[str] = None
+    types: List[str] = Field(default_factory=lambda: ["indicator", "fewshot"])
+
+
+class UserMemoryCreate(BaseModel):
+    category: str = Field(default="preference")
+    content: str
+    source: Optional[str] = "manual"
+    pinned: bool = False
+
+
+class UserMemoryUpdate(BaseModel):
+    category: Optional[str] = None
+    content: Optional[str] = None
+    source: Optional[str] = None
+    pinned: Optional[bool] = None
+
+
+class UserMemoryExtractRequest(BaseModel):
+    source: str = Field(default="latest")  # latest | session | manual
+    session_id: Optional[str] = None
+    text: Optional[str] = None
 
 
 class ChatSendRequest(BaseModel):

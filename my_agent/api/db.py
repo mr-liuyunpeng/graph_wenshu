@@ -75,6 +75,8 @@ def init_db(path: str):
             contributed_indicators INTEGER DEFAULT 0,
             contributed_fewshots INTEGER DEFAULT 0,
             common_errors TEXT DEFAULT '[]',
+            memory_items TEXT DEFAULT '[]',
+            memory_summary TEXT DEFAULT '',
             last_active TEXT
         );
     """)
@@ -82,6 +84,7 @@ def init_db(path: str):
 
     # 迁移：给旧版 messages 表添加 metadata 列（若不存在）
     _migrate_add_metadata_column()
+    _migrate_user_profile_columns()
 
 
 def _migrate_add_metadata_column():
@@ -91,6 +94,25 @@ def _migrate_add_metadata_column():
         if not any(c["name"] == "metadata" for c in cols):
             conn.execute("ALTER TABLE messages ADD COLUMN metadata TEXT DEFAULT '{}';")
             conn.commit()
+    except Exception:
+        pass
+
+
+def _migrate_user_profile_columns():
+    conn = _get_conn()
+    try:
+        cols = conn.execute("PRAGMA table_info(user_profile)").fetchall()
+        names = {c["name"] for c in cols}
+        migrations = {
+            "top_dimensions": "ALTER TABLE user_profile ADD COLUMN top_dimensions TEXT DEFAULT '[]';",
+            "query_period": "ALTER TABLE user_profile ADD COLUMN query_period TEXT DEFAULT '未知';",
+            "memory_items": "ALTER TABLE user_profile ADD COLUMN memory_items TEXT DEFAULT '[]';",
+            "memory_summary": "ALTER TABLE user_profile ADD COLUMN memory_summary TEXT DEFAULT '';",
+        }
+        for name, sql in migrations.items():
+            if name not in names:
+                conn.execute(sql)
+        conn.commit()
     except Exception:
         pass
 
@@ -256,6 +278,49 @@ def get_messages(session_id: str) -> List[dict]:
     return result
 
 
+def get_recent_conversation_context(user_id: str = "default", session_id: str = None, limit: int = 12) -> str:
+    conn = _get_conn()
+    target_session_id = session_id
+    if not target_session_id:
+        row = conn.execute(
+            "SELECT session_id FROM conversations WHERE user_id=? ORDER BY updated_at DESC LIMIT 1",
+            (user_id,),
+        ).fetchone()
+        target_session_id = row["session_id"] if row else None
+    if not target_session_id:
+        return ""
+
+    rows = conn.execute(
+        """
+        SELECT role, content, msg_type, metadata, created_at
+        FROM messages
+        WHERE session_id=?
+        ORDER BY id DESC
+        LIMIT ?
+        """,
+        (target_session_id, limit),
+    ).fetchall()
+    rows = list(reversed(rows))
+    parts = []
+    for row in rows:
+        role = row["role"]
+        content = row["content"] or ""
+        metadata_text = ""
+        try:
+            metadata = json.loads(row["metadata"] or "{}")
+            sql = metadata.get("sqlContent") or ""
+            query_result = metadata.get("queryResult") or {}
+            if sql:
+                metadata_text += f"\nSQL:\n{sql}"
+            if query_result:
+                metadata_text += f"\n结构化结果:\n{json.dumps(query_result, ensure_ascii=False, default=_json_default)[:3000]}"
+        except Exception:
+            pass
+        if content or metadata_text:
+            parts.append(f"[{role}]\n{content}{metadata_text}")
+    return "\n\n".join(parts)
+
+
 def update_message_feedback(message_id: int, feedback: str):
     conn = _get_conn()
     conn.execute("UPDATE messages SET feedback=? WHERE id=?", (feedback, message_id))
@@ -274,10 +339,161 @@ def get_profile(user_id: str = "default") -> dict:
     d["top_indicators"] = json.loads(d.get("top_indicators", "[]"))
     d["top_dimensions"] = json.loads(d.get("top_dimensions", "[]"))
     d["common_errors"] = json.loads(d.get("common_errors", "[]"))
+    d["memory_items"] = json.loads(d.get("memory_items", "[]"))
     d["satisfaction_rate"] = round(
         d["satisfaction_count"] / max(d["total_feedback_count"], 1) * 100, 1
     )
     return d
+
+
+def _json_count_list_increment(items: list, names: list, key: str = "name", limit: int = 20) -> list:
+    if not names:
+        return items or []
+    merged = {str(item.get(key)): dict(item) for item in (items or []) if item.get(key)}
+    for name in names:
+        if not name:
+            continue
+        item = merged.get(str(name), {key: str(name), "count": 0})
+        item["count"] = int(item.get("count", 0)) + 1
+        merged[str(name)] = item
+    return sorted(merged.values(), key=lambda x: x.get("count", 0), reverse=True)[:limit]
+
+
+def _json_string_list_merge(items: list, names: list, limit: int = 20) -> list:
+    result = list(items or [])
+    for name in names or []:
+        if name and name not in result:
+            result.append(name)
+    return result[:limit]
+
+
+def record_profile_signal(
+        user_id: str = "default",
+        tables: list = None,
+        indicators: list = None,
+        dimensions: list = None,
+        query_period: str = None,
+        error_type: str = None,
+):
+    conn = _get_conn()
+    profile = get_profile(user_id) or {}
+    top_tables = _json_count_list_increment(profile.get("top_tables", []), tables or [], "name")
+    top_indicators = _json_count_list_increment(profile.get("top_indicators", []), indicators or [], "name")
+    top_dimensions = _json_string_list_merge(profile.get("top_dimensions", []), dimensions or [])
+    common_errors = _json_count_list_increment(profile.get("common_errors", []), [error_type] if error_type else [], "type")
+    conn.execute(
+        """
+        UPDATE user_profile
+        SET top_tables=?, top_indicators=?, top_dimensions=?, query_period=?, common_errors=?, last_active=?
+        WHERE user_id=?
+        """,
+        (
+            json.dumps(top_tables, ensure_ascii=False),
+            json.dumps(top_indicators, ensure_ascii=False),
+            json.dumps(top_dimensions, ensure_ascii=False),
+            query_period or profile.get("query_period", "未知"),
+            json.dumps(common_errors, ensure_ascii=False),
+            datetime.now().isoformat(),
+            user_id,
+        ),
+    )
+    conn.commit()
+
+
+def list_user_memories(user_id: str = "default") -> List[Dict[str, Any]]:
+    profile = get_profile(user_id) or {}
+    memories = profile.get("memory_items", [])
+    return sorted(memories, key=lambda m: (not m.get("pinned", False), m.get("updatedAt", "")), reverse=False)
+
+
+def add_user_memory(user_id: str, category: str, content: str, source: str = "manual", pinned: bool = False) -> Dict[str, Any]:
+    conn = _get_conn()
+    memories = list_user_memories(user_id)
+    now = datetime.now().isoformat()
+    item = {
+        "id": f"mem_{uuid.uuid4().hex[:10]}",
+        "category": category or "preference",
+        "content": content.strip(),
+        "source": source or "manual",
+        "pinned": bool(pinned),
+        "createdAt": now,
+        "updatedAt": now,
+    }
+    memories.append(item)
+    conn.execute(
+        "UPDATE user_profile SET memory_items=?, memory_summary=?, last_active=? WHERE user_id=?",
+        (
+            json.dumps(memories, ensure_ascii=False, default=_json_default),
+            build_user_memory_summary(memories),
+            now,
+            user_id,
+        ),
+    )
+    conn.commit()
+    return item
+
+
+def update_user_memory(user_id: str, memory_id: str, updates: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    conn = _get_conn()
+    memories = list_user_memories(user_id)
+    now = datetime.now().isoformat()
+    updated_item = None
+    for item in memories:
+        if item.get("id") == memory_id:
+            for key in ["category", "content", "source", "pinned"]:
+                if key in updates and updates[key] is not None:
+                    item[key] = updates[key]
+            item["updatedAt"] = now
+            updated_item = item
+            break
+    if not updated_item:
+        return None
+    conn.execute(
+        "UPDATE user_profile SET memory_items=?, memory_summary=?, last_active=? WHERE user_id=?",
+        (
+            json.dumps(memories, ensure_ascii=False, default=_json_default),
+            build_user_memory_summary(memories),
+            now,
+            user_id,
+        ),
+    )
+    conn.commit()
+    return updated_item
+
+
+def delete_user_memory(user_id: str, memory_id: str) -> bool:
+    conn = _get_conn()
+    memories = list_user_memories(user_id)
+    next_memories = [m for m in memories if m.get("id") != memory_id]
+    if len(next_memories) == len(memories):
+        return False
+    conn.execute(
+        "UPDATE user_profile SET memory_items=?, memory_summary=?, last_active=? WHERE user_id=?",
+        (
+            json.dumps(next_memories, ensure_ascii=False, default=_json_default),
+            build_user_memory_summary(next_memories),
+            datetime.now().isoformat(),
+            user_id,
+        ),
+    )
+    conn.commit()
+    return True
+
+
+def build_user_memory_summary(memories: list = None, user_id: str = None) -> str:
+    if memories is None and user_id:
+        memories = list_user_memories(user_id)
+    memories = memories or []
+    pinned = [m for m in memories if m.get("pinned")]
+    normal = [m for m in memories if not m.get("pinned")]
+    ordered = pinned + normal
+    lines = []
+    for item in ordered[:20]:
+        category = item.get("category", "memory")
+        content = item.get("content", "")
+        if content:
+            lines.append(f"- [{category}] {content}")
+    return "\n".join(lines)
 
 
 def increment_query_count(user_id: str = "default"):

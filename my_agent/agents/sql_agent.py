@@ -150,7 +150,9 @@ class SQLGenerateSearchAgent:
                 "previous_query_result": "",
                 "previous_database_data": "",
                 "previous_plot_metadata": "",
-                "previous_graph_info": ""
+                "previous_graph_info": "",
+                "user_memory": "",
+                "user_id": "default",
             }
             logger.info(f"[RUN_STATE_INIT_OK] 会话状态初始化完成，包含 {len(initial_state)} 个字段")
 
