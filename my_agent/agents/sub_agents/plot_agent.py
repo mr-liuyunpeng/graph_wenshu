@@ -75,7 +75,7 @@ class PlotAgent(Agent):
         should_pause = False
         async with Aclosing(self._llm_flow.run_async(ctx)) as agen:
             async for event in agen:
-                logger.info(f"[plot content] {event}")
+                # logger.info(f"[plot content] {event}")
                 self.__maybe_save_output_to_state(event)
                 self.__save_plot_data_content(event, ctx)
                 yield event

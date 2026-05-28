@@ -231,8 +231,8 @@ class SQLExecutorAgent(BaseAgent):
         event_count = 0
         async for event in self.llm_agent.run_async(ctx):
             event_count += 1
-            logger.info(f"[SQL_EXECUTOR_EVENT] 接收事件 #{event_count}: {type(event).__name__}")
-            logger.info(f"[SQL_EXECUTOR_EVENT] 输出内容: {event}")
+            # logger.info(f"[SQL_EXECUTOR_EVENT] 接收事件 #{event_count}: {type(event).__name__}")
+            # logger.info(f"[SQL_EXECUTOR_EVENT] 输出内容: {event}")
             for part in event.content.parts:
                 if part.function_call:
                     event.actions.state_delta = sanitize_for_state(part.function_call.args)

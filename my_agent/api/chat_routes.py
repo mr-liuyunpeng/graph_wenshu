@@ -10,6 +10,8 @@ from decimal import Decimal
 from fastapi import APIRouter, Request
 from fastapi.responses import StreamingResponse
 
+from utility.logger.logger import logger
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from api.models import ChatSendRequest, ApiResponse
@@ -493,6 +495,8 @@ async def chat_send(payload: ChatSendRequest, request: Request):
                 new_message=types.Content(role="user", parts=[types.Part(text=payload.query)]),
                 run_config=run_config
             ):
+                if event.partial is False:
+                    logger.info(event)
                 author = getattr(event, 'author', '')
                 handled_tool_responses = set()
 
