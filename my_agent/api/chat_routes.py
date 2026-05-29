@@ -9,6 +9,7 @@ import time
 from decimal import Decimal
 from fastapi import APIRouter, Request
 from fastapi.responses import StreamingResponse
+from google.adk.sessions import DatabaseSessionService
 
 from utility.logger.logger import logger
 
@@ -29,6 +30,15 @@ AGENT_CACHE = {}
 
 # 全局 ADK DatabaseSessionService（跨请求/重启持久化上下文）
 _db_session_service = None
+
+
+class FilteredSessionService(DatabaseSessionService):
+    """Persist only completed ADK events; skip streaming partial chunks."""
+
+    async def append_event(self, session, event):
+        if getattr(event, "partial", False):
+            return session
+        return await super().append_event(session, event)
 
 WORKFLOW_DEFAULT_STATE = {
     "graph_info": "",
@@ -75,8 +85,7 @@ def _get_db_session_service():
         db_path = os.path.join(db_dir, "sessions.db")
         # SQLAlchemy SQLite URL：三个斜杠后接绝对路径（Windows 路径统一使用 / 分隔）
         db_url = f"sqlite+aiosqlite:///{db_path.replace(os.sep, '/')}"
-        from google.adk.sessions import DatabaseSessionService
-        _db_session_service = DatabaseSessionService(db_url=db_url)
+        _db_session_service = FilteredSessionService(db_url=db_url)
         print("db_url", db_url)
         # 开启 WAL 模式：提升并发写入性能，避免长时间 SSE 连接时 database is locked
         try:
@@ -543,7 +552,7 @@ async def chat_send(payload: ChatSendRequest, request: Request):
                                     star_idx = buf.find('/*')
                                     if star_idx >= 0 and len(buf) - star_idx >= 15:
                                         # 标签已完整可确认，冲刷缓冲区
-                                        match = re.search(r"\/\*PLANNING\*\/|\/\*ACTION\*\/|\/\*REASONING\*\/|\/\*REPLANNING\*\/|\/\*FINAL_ANSWER\*\/", buf)
+                                        match = re.search(r"/\*PLANNING\*/|/\*ACTION\*/|/\*REASONING\*/|/\*REPLANNING\*/|/\*FINAL_ANSWER\*/", buf)
                                         if match:
                                             key_word = match[0]
                                             match_start = match.start()
