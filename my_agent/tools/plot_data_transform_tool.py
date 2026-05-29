@@ -10,19 +10,35 @@
 
 
 def _transform_data(database_data, plot_metadata):
-    """数据转换核心逻辑（基于用户提供的代码）"""
+    """数据转换核心逻辑（兼容 dict 和 str 入参）"""
     import pandas as pd
     import json
 
-    # 解析 content 参数
-    content_dict = json.loads(plot_metadata)
+    # 统一解析 plot_metadata
+    if isinstance(plot_metadata, dict):
+        content_dict = plot_metadata
+    elif isinstance(plot_metadata, str):
+        try:
+            content_dict = json.loads(plot_metadata)
+        except json.JSONDecodeError:
+            content_dict = {}
+    else:
+        content_dict = {}
 
     chart_type = content_dict.get("chart_type")
     group_axis = content_dict.get("group_axis")
     chart_info, chart_info01 = {}, {}
 
-    # 解析 data_result
-    data_result_dict = json.loads(database_data)
+    # 统一解析 database_data
+    if isinstance(database_data, dict):
+        data_result_dict = database_data
+    elif isinstance(database_data, str):
+        try:
+            data_result_dict = json.loads(database_data)
+        except json.JSONDecodeError:
+            data_result_dict = {}
+    else:
+        data_result_dict = {}
 
     try:
         if chart_type == "表格" or not chart_type or not data_result_dict:

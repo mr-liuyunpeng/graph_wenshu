@@ -7,14 +7,14 @@
 @file: plot_agent.py
 @time:2026/2/25 9:58
 """
-from typing import Optional, List, Any, AsyncGenerator
+from typing import Optional, List, Any, AsyncGenerator, Literal
 
 from google.adk.agents import Agent
 from google.adk.agents import InvocationContext
 from google.adk.agents.base_agent import BaseAgentState
 from google.adk.events import Event
 from google.adk.utils.context_utils import Aclosing
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing_extensions import override
 
 from prompt.plot_metadata_prompt import plot_metadata_prompt
@@ -22,6 +22,18 @@ from tools.base import create_lite_llm_model
 from tools.plot_data_transform_tool import _transform_data
 from utility import logger
 from utility.utility import sanitize_for_state
+
+
+class PlotMetadataSchema(BaseModel):
+    """图表元数据输出 Schema"""
+    chart_type: Literal["柱状图", "折线图", "饼图", "簇状柱状图", "表格"] = Field(
+        ..., description="图表类型"
+    )
+    x_axis: Optional[str] = Field(None, description="x 轴维度字段")
+    y_axis: Optional[str] = Field(None, description="y 轴指标字段")
+    group_axis: Optional[str] = Field(
+        None, description="分组维度字段（仅簇状柱状图必填）"
+    )
 
 
 class AgentConfig(BaseModel):
@@ -132,17 +144,32 @@ class PlotAgent(Agent):
             event.actions.state_delta[self.output_key] = sanitize_for_state(result)
 
     def __save_plot_data_content(self, event, ctx: InvocationContext):
-        if ctx.session.state.get("plot_metadata"):
-            plot_metadata = ctx.session.state.get("plot_metadata")
-            plot_data = _transform_data(database_data=ctx.session.state.get("database_data"),
-                                        plot_metadata=plot_metadata.PlotMetadata)
-            event.actions.state_delta["plot_data"] = sanitize_for_state(plot_data)
+        import json
+        plot_metadata = ctx.session.state.get("plot_metadata")
+        if not plot_metadata:
+            return
+        # 统一转换为 JSON 字符串后传入
+        if isinstance(plot_metadata, dict):
+            plot_metadata_str = json.dumps(plot_metadata, ensure_ascii=False)
+        elif isinstance(plot_metadata, str):
+            plot_metadata_str = plot_metadata
+        else:
+            logger.warning(f"[PLOT_DATA] plot_metadata 类型异常: {type(plot_metadata)}")
+            return
+        plot_data = _transform_data(
+            database_data=ctx.session.state.get("database_data"),
+            plot_metadata=plot_metadata_str
+        )
+        event.actions.state_delta["plot_data"] = sanitize_for_state(plot_data)
 
 
 def getPlotAgent(llm_config):
     llm_model = create_lite_llm_model(llm_config)
-    sql_plan_agent_config = AgentConfig(name="PlotGenerator", model=llm_model,
-                                        instruction=plot_metadata_prompt,
-                                        output_key="plot_metadata")
-    sql_plan_generator = PlotAgent(sql_plan_agent_config)
-    return sql_plan_generator
+    agent_config = AgentConfig(
+        name="PlotGenerator",
+        model=llm_model,
+        instruction=plot_metadata_prompt,
+        output_key="plot_metadata",
+        output_schema=PlotMetadataSchema,
+    )
+    return PlotAgent(agent_config)

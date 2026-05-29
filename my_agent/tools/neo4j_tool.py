@@ -629,22 +629,14 @@ class Neo4jConnector:
         query_vector: List[float],
         top_k: int = 5,
     ) -> List[Dict[str, Any]]:
-        """语义搜索业务指标，并返回关联字段。"""
+        """语义搜索业务指标（孤立节点，不返回关联字段）"""
         query = """
         CALL db.index.vector.queryNodes('indicator_embedding', $top_k, $query_vector)
         YIELD node as i, score
-        OPTIONAL MATCH (i)-[:USES_COLUMN]->(c:Column)
-        WITH i, score, collect(DISTINCT {
-            tableName: c.table,
-            columnName: c.name,
-            type: c.type,
-            description: c.description
-        }) as related_columns
         RETURN i.name as name,
                i.description as description,
                i.formula as formula,
-               score,
-               related_columns
+               score
         ORDER BY score DESC
         """
         return self.execute_query(query, {
@@ -787,22 +779,14 @@ class Neo4jConnector:
         query_text: str,
         top_k: int = 5,
     ) -> List[Dict[str, Any]]:
-        """全文搜索业务指标，并返回关联字段。"""
+        """全文搜索业务指标（孤立节点，不返回关联字段）"""
         query = """
         CALL db.index.fulltext.queryNodes('indicator_fts', $query_text)
         YIELD node as i, score
-        OPTIONAL MATCH (i)-[:USES_COLUMN]->(c:Column)
-        WITH i, score, collect(DISTINCT {
-            tableName: c.table,
-            columnName: c.name,
-            type: c.type,
-            description: c.description
-        }) as related_columns
         RETURN i.name as name,
                i.description as description,
                i.formula as formula,
-               score,
-               related_columns
+               score
         ORDER BY score DESC
         LIMIT $top_k
         """
