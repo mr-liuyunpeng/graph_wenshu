@@ -137,19 +137,10 @@ class SqlPlanAgent(Agent):
         if event.get_function_responses():
             neo4j_content = event.get_function_responses()[0].to_json_dict().get("response", {}).get("data", "")
             if neo4j_content:
-                # 累积合并：多次搜索的结果合并到 graph_info，避免覆盖
+                # 累积合并：多次搜索的结果合并到 graph_info，避免覆盖，同时去重
                 existing = ctx.session.state.get("graph_info", {}) if ctx and ctx.session else {}
-                if isinstance(existing, dict) and isinstance(neo4j_content, dict):
-                    merged = {
-                        "tables": (existing.get("tables", []) or []) + (neo4j_content.get("tables", []) or []),
-                        "columns": (existing.get("columns", []) or []) + (neo4j_content.get("columns", []) or []),
-                        "text_values": (existing.get("text_values", []) or []) + (neo4j_content.get("text_values", []) or []),
-                        "indicators": (existing.get("indicators", []) or []) + (neo4j_content.get("indicators", []) or []),
-                        "sql_examples": (existing.get("sql_examples", []) or []) + (neo4j_content.get("sql_examples", []) or []),
-                    }
-                    event.actions.state_delta["graph_info"] = sanitize_for_state(merged)
-                else:
-                    event.actions.state_delta["graph_info"] = sanitize_for_state(neo4j_content)
+                merged = self._merge_graph_info(existing, neo4j_content)
+                event.actions.state_delta["graph_info"] = sanitize_for_state(merged)
 
     async def __handle_kimi_tool_protocol(self, event: Event, ctx: InvocationContext) -> bool:
         """Execute Kimi native text tool calls that ADK/LiteLLM did not parse."""
@@ -195,18 +186,45 @@ class SqlPlanAgent(Agent):
                     ctx.session.state[self.output_key] = sanitize_for_state(cleaned)
         return handled
 
+    def _dedup_list(self, items: List[Dict[str, Any]], keys: List[str]) -> List[Dict[str, Any]]:
+        seen = set()
+        result = []
+        for item in items:
+            key = tuple(str(item.get(k, "")) for k in keys)
+            if key not in seen:
+                seen.add(key)
+                result.append(item)
+        return result
+
+    def _merge_graph_info(self, existing: Dict[str, Any], neo4j_content: Dict[str, Any]) -> Dict[str, Any]:
+        if isinstance(existing, dict) and isinstance(neo4j_content, dict):
+            return {
+                "tables": self._dedup_list(
+                    (existing.get("tables", []) or []) + (neo4j_content.get("tables", []) or []),
+                    ["table_name"]
+                ),
+                "columns": self._dedup_list(
+                    (existing.get("columns", []) or []) + (neo4j_content.get("columns", []) or []),
+                    ["table_name", "column_name"]
+                ),
+                "text_values": self._dedup_list(
+                    (existing.get("text_values", []) or []) + (neo4j_content.get("text_values", []) or []),
+                    ["table_name", "column_name", "value"]
+                ),
+                "indicators": self._dedup_list(
+                    (existing.get("indicators", []) or []) + (neo4j_content.get("indicators", []) or []),
+                    ["name"]
+                ),
+                "sql_examples": self._dedup_list(
+                    (existing.get("sql_examples", []) or []) + (neo4j_content.get("sql_examples", []) or []),
+                    ["question", "sql"]
+                ),
+            }
+        return neo4j_content
+
     def __merge_graph_info(self, ctx: InvocationContext, event: Event, neo4j_content: Dict[str, Any]):
         existing = ctx.session.state.get("graph_info", {}) if ctx and ctx.session else {}
-        if isinstance(existing, dict) and isinstance(neo4j_content, dict):
-            merged = {
-                "tables": (existing.get("tables", []) or []) + (neo4j_content.get("tables", []) or []),
-                "columns": (existing.get("columns", []) or []) + (neo4j_content.get("columns", []) or []),
-                "text_values": (existing.get("text_values", []) or []) + (neo4j_content.get("text_values", []) or []),
-                "indicators": (existing.get("indicators", []) or []) + (neo4j_content.get("indicators", []) or []),
-                "sql_examples": (existing.get("sql_examples", []) or []) + (neo4j_content.get("sql_examples", []) or []),
-            }
-        else:
-            merged = neo4j_content
+        merged = self._merge_graph_info(existing, neo4j_content)
         sanitized = sanitize_for_state(merged)
         event.actions.state_delta["graph_info"] = sanitized
         if ctx and ctx.session and ctx.session.state is not None:

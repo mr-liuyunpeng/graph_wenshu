@@ -865,45 +865,7 @@ class Neo4jConnector:
             "query_vector": query_vector,
             "top_k": top_k,
         })
-    
-    def semantic_search_all_with_related(
-        self,
-        query_vector: List[float],
-        search_type: str = "all",
-        top_k: int = 5,
-    ) -> Dict[str, List[Dict[str, Any]]]:
-        """
-        综合语义搜索，搜索表、字段、文本值
-        
-        Args:
-            query_vector: 查询向量
-            search_type: 搜索类型 (all, table, column, value, indicator, sql)
-            top_k: 每种类型返回数量
-            
-        Returns:
-            各类型的搜索结果
-        """
-        results = {}
-        
-        if search_type in ["all", "table"]:
-            try:
-                results["tables"] = self.semantic_search_tables_with_related(query_vector, top_k)
-            except:
-                traceback.print_exc()
-        
-        if search_type in ["all", "column"]:
-            try:
-                results["columns"] = self.semantic_search_columns_with_related(query_vector, top_k)
-            except:
-                traceback.print_exc()
-        
-        if search_type in ["all", "value"]:
-            try:
-                results["text_values"] = self.semantic_search_text_values_with_related(query_vector, top_k)
-            except:
-                traceback.print_exc()
-        
-        return results
+
 
     def _get_result_key(self, item: Dict[str, Any]) -> str:
         """根据结果类型生成唯一键，用于 RRF 去重"""
