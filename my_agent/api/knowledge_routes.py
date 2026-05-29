@@ -4,8 +4,11 @@ import sys
 import asyncio
 import threading
 import json
+import traceback
 from datetime import datetime
 from fastapi import APIRouter, Request
+
+from utility.logger.logger import logger
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -112,16 +115,11 @@ async def create_indicator(payload: IndicatorCreate, request: Request):
         uid = get_current_user_id(request)
         user_config = get_user_config(uid)
         nc = _neo4j()
-        embedding_svc = get_embedding_service(user_config.get("embedding"))
 
-        text_for_embed = f"指标名称: {payload.name}. 描述: {payload.description}. 公式: {payload.formula}"
-        embedding = await embedding_svc.embed_text(text_for_embed)
-
-        nc.create_indicator_node_with_embedding(
+        nc.create_indicator_node(
             name=payload.name,
             description=payload.description,
             formula=payload.formula,
-            embedding=embedding,
         )
         now = datetime.now().isoformat()
         nc.execute_write(
@@ -135,54 +133,22 @@ async def create_indicator(payload: IndicatorCreate, request: Request):
             {"name": payload.name, "user_id": uid, "source": payload.source or "manual", "now": now},
         )
 
-        related_tables, related_columns = await _infer_indicator_relations(payload, user_config)
-
-        if related_columns:
-            table_columns = [{"table": c["table"], "column": c["column"]} for c in related_columns]
-            nc.link_indicator_to_columns(payload.name, table_columns)
+        try:
+            embedding_svc = get_embedding_service(user_config.get("embedding"))
+            text_for_embed = f"指标名称: {payload.name}. 描述: {payload.description}. 公式: {payload.formula}"
+            embedding = await embedding_svc.embed_text(text_for_embed)
+            nc.set_node_embedding("Indicator", "name", payload.name, embedding)
+        except:
+            logger.info("Failed to embed indicator:",  traceback.format_exc())
 
         increment_contributed_indicator(uid)
 
         return ApiResponse(success=True, data={
             "name": payload.name,
-            "relatedTables": related_tables,
-            "relatedColumns": [
-                {"tableName": c.get("table"), "columnName": c.get("column")}
-                for c in related_columns
-            ],
             "createdAt": datetime.now().isoformat(),
         })
     except Exception as e:
         return ApiResponse(success=False, error=str(e))
-
-
-async def _infer_indicator_relations(payload: IndicatorCreate, user_config: dict = None):
-    try:
-        nc = _neo4j()
-        embedding_svc = get_embedding_service((user_config or {}).get("embedding"))
-
-        query_vec = await embedding_svc.embed_text(f"{payload.name} {payload.description} {payload.formula}")
-        search_results = nc.hybrid_semantic_search_all_with_related(
-            query_text=payload.name,
-            query_vector=query_vec,
-            search_type="all",
-            top_k=5,
-        )
-
-        tables = [t.get("table_name", "") for t in search_results.get("tables", [])]
-        columns = [
-            {"table": c.get("table_name", ""), "column": c.get("column_name", "")}
-            for c in search_results.get("columns", [])
-        ]
-
-        related_tables = list(set(tables))
-        related_columns = [dict(t) for t in {tuple(c.items()) for c in columns}]
-
-        return related_tables, related_columns
-    except Exception as e:
-        from utility import logger
-        logger.warning(f"[INDICATOR_INFER] 推理关联失败: {e}")
-        return [], []
 
 
 @router.get("/indicators")
@@ -192,11 +158,9 @@ async def list_indicators(request: Request):
         nc = _neo4j()
         results = nc.execute_query("""
             MATCH (i:Indicator)
-            WHERE i.user_id IS NULL OR i.user_id = $user_id
-            OPTIONAL MATCH (i)-[:USES_COLUMN]->(c:Column)
+            WHERE i.user_id IS NULL OR i.user_id = $user_id OR i.user_id = 'default'
             RETURN i.name as name, i.description as description, i.formula as formula,
-                   i.source as source, i.created_at as createdAt, i.updated_at as updatedAt,
-                   collect(DISTINCT {tableName: c.table, columnName: c.name}) as relatedColumns
+                   i.source as source, i.created_at as createdAt, i.updated_at as updatedAt
             ORDER BY i.name
         """, {"user_id": uid})
         indicators = []
@@ -209,14 +173,6 @@ async def list_indicators(request: Request):
                 "source": row.get("source", "manual"),
                 "createdAt": row.get("createdAt", ""),
                 "updatedAt": row.get("updatedAt", ""),
-                "relatedColumns": [
-                    c for c in (row.get("relatedColumns") or [])
-                    if c and c.get("tableName")
-                ],
-                "relatedTables": list(set(
-                    c["tableName"] for c in (row.get("relatedColumns") or [])
-                    if c and c.get("tableName")
-                )),
             })
         return ApiResponse(success=True, data=indicators)
     except Exception as e:
