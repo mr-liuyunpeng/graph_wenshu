@@ -81,6 +81,7 @@ class Settings(BaseSettings):
 
     USE_QA_SEARCH: bool = False
     USE_HYBRID_SEARCH: bool = False
+    SESSION_MAX_EVENTS: int = 6
 
     # ==============================================================
     # app config

@@ -10,6 +10,9 @@ from decimal import Decimal
 from fastapi import APIRouter, Request
 from fastapi.responses import StreamingResponse
 from google.adk.sessions import DatabaseSessionService
+from google.adk.sessions.base_session_service import BaseSessionService
+from google.adk.sessions.database_session_service import StorageEvent, StorageSession
+from sqlalchemy import delete, select
 
 from utility.logger.logger import logger
 
@@ -23,6 +26,7 @@ from api.db import (
     record_profile_signal, get_user_config,
 )
 from api.deps import get_llm_config, get_current_user_id
+from config.conf import setting
 
 router = APIRouter()
 
@@ -32,13 +36,125 @@ AGENT_CACHE = {}
 _db_session_service = None
 
 
+def _session_max_events() -> int:
+    value = os.getenv("SESSION_MAX_EVENTS") or os.getenv("ADK_SESSION_MAX_EVENTS") or getattr(setting, "SESSION_MAX_EVENTS", 6)
+    try:
+        return max(1, int(value))
+    except Exception:
+        return 6
+
+
 class FilteredSessionService(DatabaseSessionService):
-    """Persist only completed ADK events; skip streaming partial chunks."""
+    """Persist only compact conversational events for ADK session replay."""
+
+    def __init__(self, *args, max_events: int = None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.max_events = max_events or _session_max_events()
 
     async def append_event(self, session, event):
         if getattr(event, "partial", False):
-            return session
-        return await super().append_event(session, event)
+            return event
+
+        if self._should_skip_event(event):
+            return await self._apply_state_without_persisting_event(session, event)
+
+        appended_event = await super().append_event(session, event)
+        await self._trim_old_events(session)
+        return appended_event
+
+    def _should_skip_event(self, event) -> bool:
+        return (
+            self._has_react_thought(event)
+            or self._has_tool_call(event)
+            or self._has_tool_response(event)
+        )
+
+    def _has_react_thought(self, event) -> bool:
+        content = getattr(event, "content", None)
+        parts = getattr(content, "parts", None) or []
+        if any(getattr(part, "thought", False) for part in parts):
+            return True
+        react_tags = ("/*PLANNING*/", "/*REASONING*/", "/*ACTION*/", "/*REPLANNING*/")
+        for part in parts:
+            text = getattr(part, "text", None)
+            if text and any(tag in text.upper() for tag in react_tags):
+                return True
+        return False
+
+    def _has_tool_call(self, event) -> bool:
+        try:
+            if event.get_function_calls():
+                return True
+        except Exception:
+            pass
+        content = getattr(event, "content", None)
+        return any(
+            getattr(part, "function_call", None)
+            for part in (getattr(content, "parts", None) or [])
+        )
+
+    def _has_tool_response(self, event) -> bool:
+        try:
+            if event.get_function_responses():
+                return True
+        except Exception:
+            pass
+        content = getattr(event, "content", None)
+        return any(
+            getattr(part, "function_response", None)
+            for part in (getattr(content, "parts", None) or [])
+        )
+
+    async def _apply_state_without_persisting_event(self, session, event):
+        if self._has_tool_call(event) or self._has_tool_response(event):
+            runtime_event = await BaseSessionService.append_event(self, session=session, event=event)
+            await self._persist_state_delta(session, runtime_event)
+            return runtime_event
+
+        event = self._trim_temp_delta_state(event)
+        self._update_session_state(session, event)
+        await self._persist_state_delta(session, event)
+        return event
+
+    async def _persist_state_delta(self, session, event):
+        if not event.actions or not event.actions.state_delta:
+            return
+        async with self.database_session_factory() as sql_session:
+            storage_session = await sql_session.get(
+                StorageSession,
+                (session.app_name, session.user_id, session.id),
+            )
+            if storage_session:
+                storage_session.state = storage_session.state | dict(session.state)
+                await sql_session.commit()
+                await sql_session.refresh(storage_session)
+                session.last_update_time = storage_session.update_timestamp_tz
+
+    async def _trim_old_events(self, session):
+        if self.max_events <= 0:
+            return
+        async with self.database_session_factory() as sql_session:
+            result = await sql_session.execute(
+                select(StorageEvent.id)
+                .where(
+                    StorageEvent.app_name == session.app_name,
+                    StorageEvent.user_id == session.user_id,
+                    StorageEvent.session_id == session.id,
+                )
+                .order_by(StorageEvent.timestamp.desc())
+            )
+            event_ids = list(result.scalars().all())
+            stale_ids = event_ids[self.max_events:]
+            if stale_ids:
+                await sql_session.execute(
+                    delete(StorageEvent).where(
+                        StorageEvent.app_name == session.app_name,
+                        StorageEvent.user_id == session.user_id,
+                        StorageEvent.session_id == session.id,
+                        StorageEvent.id.in_(stale_ids),
+                    )
+                )
+                await sql_session.commit()
 
 WORKFLOW_DEFAULT_STATE = {
     "graph_info": "",
