@@ -102,7 +102,7 @@ async def test_db(config: DBConfigModel):
         s.database = config.database
         s.charset = config.charset
         try:
-            db = DatabaseConnector()
+            db = DatabaseConnector(config.model_dump())
             db.connect()
             tables = db.get_all_tables()
             db.disconnect()

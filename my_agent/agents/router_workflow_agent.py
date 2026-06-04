@@ -40,6 +40,10 @@ STATE_KEYS = {
     "plot_metadata": "",
     "database_data": "",
     "plot_data": "",
+    "query_summary": "",
+    "sql_query_success": "",
+    "sql_plan_retry_count": 0,
+    "sql_executor_retry_reason": "",
     "route_task": "",
     "route_reason": "",
     "route_decision": {},
@@ -137,16 +141,44 @@ class BIQueryWorkflowAgent(BaseAgent):
         steps = self._steps_for_route(route)
         logger.info(f"[BI_WORKFLOW_ROUTE] route={route}, steps={[name for name, _ in steps]}")
 
-        for step_name, agent in steps:
+        for index, (step_name, agent) in enumerate(steps):
             if not agent:
                 logger.error(f"[BI_WORKFLOW_STEP_MISSING] {step_name} Agent 不存在")
                 ctx.session.state["error"] = f"{step_name} Agent 不存在"
                 return
 
-            logger.info(f"[BI_WORKFLOW_STEP_START] {step_name}")
-            async for event in agent.run_async(ctx):
+            if step_name == "PlotGenerator" and self._sql_executor_failed(ctx):
+                logger.warning("[BI_WORKFLOW_CUTOFF] SQLExecutor failed; skip PlotGenerator")
+                self._mark_sql_failure_cutoff(ctx)
+                return
+
+            async for event in self._run_step(step_name, agent, ctx):
                 yield event
-            logger.info(f"[BI_WORKFLOW_STEP_END] {step_name}")
+
+            if step_name == "SQLExecutor" and self._sql_executor_failed(ctx):
+                has_plot_after = any(name == "PlotGenerator" for name, _ in steps[index + 1:])
+                if not has_plot_after:
+                    continue
+
+                retry_count = self._int_state(ctx, "sql_plan_retry_count")
+                if retry_count >= 1 or not self.sql_plan_agent:
+                    logger.warning("[BI_WORKFLOW_CUTOFF] SQLExecutor retry exhausted; stop workflow")
+                    self._mark_sql_failure_cutoff(ctx)
+                    return
+
+                logger.info("[BI_WORKFLOW_REPLAN] SQLExecutor failed; retry SQLPlanGenerator once")
+                self._prepare_sql_plan_retry(ctx)
+                async for event in self._run_step("SQLPlanGenerator", self.sql_plan_agent, ctx):
+                    yield event
+
+                self._prepare_sql_executor_retry(ctx)
+                async for event in self._run_step("SQLExecutor", self.sql_executor_agent, ctx):
+                    yield event
+
+                if self._sql_executor_failed(ctx):
+                    logger.warning("[BI_WORKFLOW_CUTOFF] SQLExecutor failed after replan; skip PlotGenerator")
+                    self._mark_sql_failure_cutoff(ctx)
+                    return
 
     def _ensure_state(self, ctx: InvocationContext):
         if not ctx.session.state:
@@ -199,6 +231,10 @@ class BIQueryWorkflowAgent(BaseAgent):
                     "plot_metadata",
                     "database_data",
                     "plot_data",
+                    "query_summary",
+                    "sql_query_success",
+                    "sql_plan_retry_count",
+                    "sql_executor_retry_reason",
                 ],
             )
         elif route == ROUTE_SQL_REWRITE:
@@ -212,6 +248,10 @@ class BIQueryWorkflowAgent(BaseAgent):
                     "plot_metadata",
                     "database_data",
                     "plot_data",
+                    "query_summary",
+                    "sql_query_success",
+                    "sql_plan_retry_count",
+                    "sql_executor_retry_reason",
                 ],
             )
             state["sql_plan"] = previous_context.get("previous_sql_plan", "")
@@ -219,7 +259,19 @@ class BIQueryWorkflowAgent(BaseAgent):
             delta["sql_plan"] = state["sql_plan"]
             delta["graph_info"] = state["graph_info"]
         elif route == ROUTE_PLOT_ONLY:
-            self._clear_state(state, delta, ["error", "plot_metadata", "plot_data"])
+            self._clear_state(
+                state,
+                delta,
+                [
+                    "error",
+                    "plot_metadata",
+                    "plot_data",
+                    "query_summary",
+                    "sql_query_success",
+                    "sql_plan_retry_count",
+                    "sql_executor_retry_reason",
+                ],
+            )
             state["sql"] = previous_context.get("previous_sql", "")
             state["database_data"] = previous_context.get("previous_database_data", "")
             state["query_result"] = previous_context.get("previous_query_result", "")
@@ -230,8 +282,65 @@ class BIQueryWorkflowAgent(BaseAgent):
 
     def _clear_state(self, state: Dict[str, Any], delta: Dict[str, Any], keys: List[str]):
         for key in keys:
-            state[key] = "" if key != "route_decision" else {}
+            state[key] = 0 if key == "sql_plan_retry_count" else ("" if key != "route_decision" else {})
             delta[key] = state[key]
+
+    async def _run_step(
+            self,
+            step_name: str,
+            agent: Any,
+            ctx: InvocationContext,
+    ) -> AsyncGenerator[Event, None]:
+        logger.info(f"[BI_WORKFLOW_STEP_START] {step_name}")
+        async for event in agent.run_async(ctx):
+            yield event
+        logger.info(f"[BI_WORKFLOW_STEP_END] {step_name}")
+
+    def _sql_executor_failed(self, ctx: InvocationContext) -> bool:
+        state = ctx.session.state or {}
+        success = state.get("sql_query_success", "")
+        if success is True or str(success).lower() == "true":
+            return False
+        if success is False or str(success).lower() == "false":
+            return True
+        return bool(state.get("error")) and not bool(state.get("database_data"))
+
+    def _int_state(self, ctx: InvocationContext, key: str) -> int:
+        try:
+            return int((ctx.session.state or {}).get(key) or 0)
+        except Exception:
+            return 0
+
+    def _prepare_sql_plan_retry(self, ctx: InvocationContext):
+        state = ctx.session.state
+        state["sql_plan_retry_count"] = self._int_state(ctx, "sql_plan_retry_count") + 1
+        state["sql_executor_retry_reason"] = state.get("error", "")
+        state["previous_sql"] = state.get("sql", "")
+        state["previous_sql_plan"] = state.get("sql_plan", "")
+        state["previous_query_result"] = state.get("query_result", "")
+
+    def _prepare_sql_executor_retry(self, ctx: InvocationContext):
+        state = ctx.session.state
+        state["query_result"] = ""
+        state["database_data"] = ""
+        state["plot_metadata"] = ""
+        state["plot_data"] = ""
+        state["query_summary"] = ""
+        state["sql_query_success"] = ""
+        state["error"] = ""
+
+    def _mark_sql_failure_cutoff(self, ctx: InvocationContext):
+        state = ctx.session.state
+        reason = state.get("error") or state.get("sql_executor_retry_reason") or "SQL query failed"
+        state["error"] = reason
+        state["sql_query_success"] = False
+        state["plot_metadata"] = ""
+        state["plot_data"] = ""
+        if not state.get("query_summary"):
+            state["query_summary"] = (
+                "查询暂未成功。请补充更明确的查询条件，例如时间范围、指标口径、"
+                "统计维度或筛选对象后再试。"
+            )
 
     def _steps_for_route(self, route: str) -> List[Tuple[str, Any]]:
         if route == ROUTE_SQL_REWRITE:

@@ -37,15 +37,7 @@ def get_neo4j_connector(uri: str = None, username: str = None, password: str = N
 
 
 def get_db_connector(config: dict = None):
-    from config.conf import setting as s
-    if config:
-        s.host = config.get("host", s.host)
-        s.port = str(config.get("port", s.port))
-        s.username = config.get("username", s.username)
-        s.password = config.get("password", s.password)
-        s.database = config.get("database", s.database)
-        s.charset = config.get("charset", s.charset)
-    conn = DatabaseConnector()
+    conn = DatabaseConnector(config)
     conn.connect()
     return conn
 

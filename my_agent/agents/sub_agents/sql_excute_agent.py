@@ -15,6 +15,7 @@ from google.adk.agents.invocation_context import InvocationContext
 from google.adk.events import Event
 from google.adk.planners import PlanReActPlanner
 from config.conf import setting
+from prompt.sql_dialect import build_sql_generate_prompt
 from prompt.sql_generate_prompt import sql_generate_prompt
 from tools.base import create_adk_agent
 from tools.database_tool import DatabaseConnector
@@ -98,6 +99,44 @@ def _extract_sql_from_python_style(text: str) -> Optional[str]:
     return None
 
 
+def _row_count(data: Any) -> Optional[int]:
+    if isinstance(data, list):
+        return len(data)
+    if isinstance(data, dict):
+        for key in ("rows", "data"):
+            value = data.get(key)
+            if isinstance(value, list):
+                return len(value)
+    return None
+
+
+def _success_summary(data: Any) -> str:
+    count = _row_count(data)
+    if count is None:
+        return "查询已成功完成，结果已返回。"
+    return f"查询已成功完成，共返回 {count} 条记录。"
+
+
+def _failure_summary(error: Any) -> str:
+    detail = str(error or "").strip()
+    if detail:
+        return (
+            "查询暂未成功。请补充更明确的查询条件，例如时间范围、指标口径、"
+            f"统计维度或筛选对象后再试。失败原因：{detail}"
+        )
+    return "查询暂未成功。请补充更明确的查询条件，例如时间范围、指标口径、统计维度或筛选对象后再试。"
+
+
+def _merge_state_delta(event: Event, values: Dict[str, Any]):
+    event.actions.state_delta = event.actions.state_delta or {}
+    event.actions.state_delta.update(sanitize_for_state(values))
+
+
+def _merge_session_state(ctx: InvocationContext, values: Dict[str, Any]):
+    if ctx and ctx.session and ctx.session.state is not None:
+        ctx.session.state.update(sanitize_for_state(values))
+
+
 async def _handle_text_tool_protocol(agent, event: Event, ctx: InvocationContext) -> bool:
     if event.author != agent.name or not event.is_final_response():
         return False
@@ -115,17 +154,34 @@ async def _handle_text_tool_protocol(agent, event: Event, ctx: InvocationContext
         event.actions.state_delta = event.actions.state_delta or {}
         event.actions.state_delta["sql"] = sql
         if result.get("error"):
-            event.actions.state_delta["error"] = result.get("error")
-            if ctx and ctx.session and ctx.session.state is not None:
-                ctx.session.state["sql"] = sql
-                ctx.session.state["error"] = result.get("error")
+            error = result.get("error")
+            _merge_state_delta(event, {
+                "error": error,
+                "sql_query_success": False,
+                "query_summary": _failure_summary(error),
+            })
+            _merge_session_state(ctx, {
+                "sql": sql,
+                "error": error,
+                "sql_query_success": False,
+                "query_summary": _failure_summary(error),
+            })
         else:
             data = sanitize_for_state(result.get("data"))
             event.actions.escalate = True
-            event.actions.state_delta["database_data"] = data
-            if ctx and ctx.session and ctx.session.state is not None:
-                ctx.session.state["sql"] = sql
-                ctx.session.state["database_data"] = data
+            _merge_state_delta(event, {
+                "database_data": data,
+                "error": "",
+                "sql_query_success": True,
+                "query_summary": _success_summary(result.get("data")),
+            })
+            _merge_session_state(ctx, {
+                "sql": sql,
+                "database_data": data,
+                "error": "",
+                "sql_query_success": True,
+                "query_summary": _success_summary(result.get("data")),
+            })
         event.actions.state_delta["kimi_tool_compat"] = {
             "tool": "execute_sql_query",
             "success": not bool(result.get("error")),
@@ -133,8 +189,16 @@ async def _handle_text_tool_protocol(agent, event: Event, ctx: InvocationContext
         return True
     except Exception as e:
         logger.exception(f"[KIMI_TOOL_COMPAT] SQL 工具执行失败: {e}")
-        event.actions.state_delta = event.actions.state_delta or {}
-        event.actions.state_delta["error"] = str(e)
+        _merge_state_delta(event, {
+            "error": str(e),
+            "sql_query_success": False,
+            "query_summary": _failure_summary(e),
+        })
+        _merge_session_state(ctx, {
+            "error": str(e),
+            "sql_query_success": False,
+            "query_summary": _failure_summary(e),
+        })
         return False
 
 
@@ -176,10 +240,11 @@ class SQLExecutorAgent(BaseAgent):
         """
         # 创建 SQL 执行工具
         execute_sql_tool = create_sql_executor_tool(db_connector)
+        dialect_prompt = build_sql_generate_prompt(sql_generate_prompt, db_connector.db_type.value)
         llm_agent = create_adk_agent(
             name=name,
             llm_config=llm_config,
-            instruction=sql_generate_prompt,
+            instruction=dialect_prompt,
             planner=PlanReActPlanner(),
             tools=[execute_sql_tool],  # 无需工具，仅生成方案
             output_key="query_result"  # 将输出保存到 query_result 状态键
@@ -233,16 +298,42 @@ class SQLExecutorAgent(BaseAgent):
             event_count += 1
             # logger.info(f"[SQL_EXECUTOR_EVENT] 接收事件 #{event_count}: {type(event).__name__}")
             # logger.info(f"[SQL_EXECUTOR_EVENT] 输出内容: {event}")
-            for part in event.content.parts:
+            parts = getattr(getattr(event, "content", None), "parts", None) or []
+            for part in parts:
                 if part.function_call:
                     event.actions.state_delta = sanitize_for_state(part.function_call.args)
                     logger.info(f"[SQL_EXECUTOR_LLM_RESPONSE] LLM 响应文本: {part}")
                 if part.function_response and part.function_response.name == "execute_sql_query":
-                    if not part.function_response.response.get("error"):
+                    response = part.function_response.response or {}
+                    if not response.get("error"):
+                        data = response.get("data")
+                        summary = _success_summary(data)
                         event.actions.escalate = True
-                        event.actions.state_delta = sanitize_for_state({"database_data": part.function_response.response.get("data")})
+                        _merge_state_delta(event, {
+                            "database_data": data,
+                            "error": "",
+                            "sql_query_success": True,
+                            "query_summary": summary,
+                        })
+                        _merge_session_state(ctx, {
+                            "database_data": sanitize_for_state(data),
+                            "error": "",
+                            "sql_query_success": True,
+                            "query_summary": summary,
+                        })
                     else:
-                        event.actions.state_delta = sanitize_for_state({"error": part.function_response.response.get("error")})
+                        error = response.get("error")
+                        summary = _failure_summary(error)
+                        _merge_state_delta(event, {
+                            "error": error,
+                            "sql_query_success": False,
+                            "query_summary": summary,
+                        })
+                        _merge_session_state(ctx, {
+                            "error": error,
+                            "sql_query_success": False,
+                            "query_summary": summary,
+                        })
             await _handle_text_tool_protocol(self, event, ctx)
             yield event
 

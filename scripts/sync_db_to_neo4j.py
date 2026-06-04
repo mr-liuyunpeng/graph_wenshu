@@ -25,15 +25,16 @@ MYSQL_TEXT_TYPES = {
 }
 
 
-async def sync_database_to_neo4j():
+async def sync_database_to_neo4j(db_config=None):
+    db_config = db_config or {}
     # ============================================================
     # 1. 连接 MySQL 数据库
     # ============================================================
     print("[1/5] 连接 MySQL 数据库...")
-    print(f"  -> 类型: {setting.type}")
-    print(f"  -> 地址: {setting.host}:{setting.port}")
-    print(f"  -> 库名: {setting.database}")
-    db = DatabaseConnector()
+    print(f"  -> 类型: {db_config.get('dbType', setting.type)}")
+    print(f"  -> 地址: {db_config.get('host', setting.host)}:{db_config.get('port', setting.port)}")
+    print(f"  -> 库名: {db_config.get('database', setting.database)}")
+    db = DatabaseConnector(db_config)
     db.connect()
 
     tables = db.get_all_tables()

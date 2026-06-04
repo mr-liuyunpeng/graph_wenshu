@@ -47,7 +47,7 @@ SQL_GENERATION_SYSTEM_PROMPT = """
 | 限制行数 | LIMIT n | LIMIT n | LIMIT n | FETCH FIRST n ROWS | TOP n |
 | 字符串引号 | ' 或 " | ' | ' | ' | ' |
 | 空值处理 | IFNULL() | COALESCE() | IFNULL() | NVL() | ISNULL() |
-| 字符串连接 | CONCAT() | \|\| | \|\| | \|\| | + 或 CONCAT() |
+| 字符串连接 | CONCAT() | 双竖线运算符 | 双竖线运算符 | 双竖线运算符 | + 或 CONCAT() |
 | 当前时间 | NOW() | NOW() | datetime('now') | SYSDATE | GETDATE() |
 
 ## 输出格式
@@ -60,7 +60,7 @@ SQL_GENERATION_SYSTEM_PROMPT = """
 ```
 """
 
-sql_generate_prompt = """你是一个 MySQL SQL 专家。当前数据库为 MySQL，请严格遵循 MySQL 语法。
+sql_generate_prompt = """你是一个 SQL 专家。请严格遵循顶部声明的当前数据库方言。
 
 根据以下信息生成和执行 SQL 查询：
 
@@ -93,23 +93,19 @@ sql_generate_prompt = """你是一个 MySQL SQL 专家。当前数据库为 MySQ
 - indicators：用户在知识管理中确认保存到 Neo4j 的指标口径
 - sql_examples：用户在知识管理中确认保存到 Neo4j 的 Query+SQL 示例
 
-**数据库类型：MySQL（严格使用 MySQL 语法）**
+**数据库类型：以前置的当前数据库方言声明为准**
 
-## MySQL 语法要点
-- 限制行数：LIMIT n（默认返回 100 条）
-- 字符串连接：CONCAT()
-- 空值处理：IFNULL(expr, default) 或 COALESCE()
-- 当前时间：NOW()
-- 字符串匹配：LIKE 'pattern' 或 REGEXP
-- 日期格式化：DATE_FORMAT(date, '%Y-%m-%d')
-- 反引号：表名/字段名如有特殊字符或关键字，使用反引号包裹
+## 方言约束
+- 使用顶部声明的当前数据库方言，不要混用其他数据库的函数、分页语法或标识符转义方式
+- 默认最多返回 100 条数据；限制行数时使用当前数据库方言对应的语法
+- 日期函数、字符串连接、空值处理和字符串匹配均使用当前数据库方言支持的写法
 
 ## 任务
-1. 如果当前工作流任务是 FULL_QUERY：根据 SQL 查询方案和图谱知识库生成 MySQL 兼容的 SQL 查询
+1. 如果当前工作流任务是 FULL_QUERY：根据 SQL 查询方案和图谱知识库生成符合当前数据库方言的 SQL 查询
 2. 如果当前工作流任务是 SQL_REWRITE：基于“上一轮 SQL”和当前用户要求改写 SQL，不要重新规划表结构；除非上一轮 SQL 明显缺失必要字段，否则优先复用原 SQL 的表、JOIN 和字段命名
 3. 绝不能在 SQL_REWRITE 中继续使用已被用户要求移除的时间、筛选、limit、排序、维度或指标
 4. 如果用户要求增删维度/指标，必须同步调整 SELECT、GROUP BY、ORDER BY 和别名
-5. 如果用户要求改 limit 或排序，只修改 LIMIT/ORDER BY，保持其他查询逻辑稳定
+5. 如果用户要求修改行数限制或排序，只修改当前数据库方言对应的限制行数语法或 ORDER BY，保持其他查询逻辑稳定
 6. 如果 graph_info.indicators 中存在高相关指标，必须优先采用其 formula 和描述作为计算口径
 7. 如果 graph_info.sql_examples 中存在高相关示例，应复用其 SQL 结构并按当前问题调整条件
 8. 如果用户专属记忆中有默认口径、区域、时间、排序或图表偏好，在当前问题未明确覆盖时应采用

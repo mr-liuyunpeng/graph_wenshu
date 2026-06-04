@@ -67,14 +67,33 @@ class DatabaseConnector:
         DatabaseType.SQLITE: "sqlite:///{database}",
     }
 
-    def __init__(self):
+    def __init__(self, config: Optional[Dict[str, Any]] = None):
         """
         初始化数据库连接器
         
         Args:
             config: 数据库配置字典
         """
-        self.db_type = DatabaseType(setting.type)
+        config = config or {}
+        configured_type = config.get("dbType") or config.get("db_type") or config.get("type") or setting.type
+        try:
+            self.db_type = DatabaseType(str(configured_type).lower())
+        except ValueError as exc:
+            supported = ", ".join(db_type.value for db_type in DatabaseType)
+            raise ValueError(f"不支持的数据库类型: {configured_type}。当前支持: {supported}") from exc
+        self.config = {
+            "username": config.get("username", setting.username),
+            "password": config.get("password", setting.password),
+            "host": config.get("host", setting.host),
+            "port": str(config.get("port", setting.port)),
+            "database": config.get("database", setting.database),
+            "charset": config.get("charset", setting.charset),
+            "pool": {
+                "min_size": config.get("poolMin", setting.pool.get("min_size", 5)),
+                "max_size": config.get("poolMax", setting.pool.get("max_size", 20)),
+                "timeout": setting.pool.get("timeout", 30),
+            },
+        }
         self.engine: Optional[Engine] = None
         self._metadata: Optional[MetaData] = None
 
@@ -82,19 +101,19 @@ class DatabaseConnector:
         """构建数据库连接字符串"""
         template = self.CONNECTION_STRINGS[self.db_type]
         return template.format(
-            username=setting.username,
-            password=setting.password,
-            host=setting.host,
-            port=setting.port,
-            database=setting.database,
-            charset=setting.charset
+            username=self.config["username"],
+            password=self.config["password"],
+            host=self.config["host"],
+            port=self.config["port"],
+            database=self.config["database"],
+            charset=self.config["charset"],
         )
 
     def connect(self) -> bool:
         """建立数据库连接"""
         try:
             connection_string = self._build_connection_string()
-            pool_config = setting.pool
+            pool_config = self.config["pool"]
 
             connect_args = {}
             # MySQL 禁用 SSL（对应 pymysql ssl={"fake_flag_to_enable_tls": False}）

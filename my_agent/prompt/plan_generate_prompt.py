@@ -55,6 +55,12 @@ generate_plan_prompt = """你是一个 SQL 专家和数据库架构师。你需�
 **已检索到的图谱信息：**
 {{graph_info}}
 
+**上一轮 SQL 执行失败信息（仅在重规划时使用）：**
+{{sql_executor_retry_reason}}
+
+**上一轮失败 SQL（仅在重规划时使用）：**
+{{previous_sql}}
+
 如果这里不是空，说明 semantic_search 已经返回，或者后端兼容层已经执行了 Kimi 文本工具调用。此时必须直接基于 graph_info 评估信息充分性并输出 SQL 查询方案，不要再次输出、模拟或书写 `functions.xxx <|tool_call_argument_begin|>` 形式的工具调用文本。
 
 **用户专属记忆：**

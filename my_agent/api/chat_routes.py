@@ -165,6 +165,10 @@ WORKFLOW_DEFAULT_STATE = {
     "plot_metadata": "",
     "database_data": "",
     "plot_data": "",
+    "query_summary": "",
+    "sql_query_success": "",
+    "sql_plan_retry_count": 0,
+    "sql_executor_retry_reason": "",
     "route_task": "",
     "route_reason": "",
     "route_decision": {},
@@ -396,15 +400,18 @@ def _extract_profile_signals(final_state: dict) -> dict:
     }
 
 
-def _get_or_create_agent(llm_config: dict = None):
+def _get_or_create_agent(llm_config: dict = None, db_config: dict = None):
     from agents.sql_agent import SQLGenerateSearchAgent
     from tools.database_tool import DatabaseConnector
     from tools.neo4j_tool import Neo4jConnector
     from config.conf import setting
 
-    cache_key = json.dumps(llm_config or {}, sort_keys=True)
+    cache_key = json.dumps(
+        {"llm": llm_config or {}, "db": db_config or {}},
+        sort_keys=True,
+    )
     if cache_key not in AGENT_CACHE:
-        db = DatabaseConnector()
+        db = DatabaseConnector(db_config)
         db.connect()
         neo4j = Neo4jConnector({
             "uri": setting.DEFAULT_NEO4J_URI,
@@ -580,7 +587,7 @@ async def chat_send(payload: ChatSendRequest, request: Request):
         yield _sse({'type': 'status', 'content': 'started'})
 
         try:
-            agent = _get_or_create_agent(llm_config)
+            agent = _get_or_create_agent(llm_config, user_config.get("db"))
 
             from google.adk.runners import Runner
             from google.adk.agents import RunConfig
@@ -803,17 +810,21 @@ async def chat_send(payload: ChatSendRequest, request: Request):
                         sent_sql = True
                         yield _sse({'type': 'sql', 'content': delta['sql']})
                     if not skip_delta_cards and not sent_data and (delta.get('database_data') or delta.get('query_result')):
+                        current_sql_success = delta.get('sql_query_success', session.state.get('sql_query_success', ''))
+                        if delta.get('query_result') and str(current_sql_success).lower() == 'false':
+                            continue
                         sent_data = True
                         dd = delta.get('database_data', '')
                         qr = delta.get('query_result', '')
+                        summary = delta.get('query_summary') or ''
                         if dd:
                             normalized = _normalize_query_result(dd)
                             if normalized:
-                                yield _sse({'type': 'query_data', 'content': '', 'queryResult': normalized})
+                                yield _sse({'type': 'query_data', 'content': '', 'queryResult': normalized, 'summary': summary})
                         elif qr:
                             cleaned = _clean_process_tags(qr)
                             if cleaned:
-                                yield _sse({'type': 'query_result', 'content': cleaned})
+                                yield _sse({'type': 'query_result', 'content': cleaned, 'summary': summary})
 
             # ======== Agent 完成 → 最终卡片 ========
             final_session = await session_service.get_session(
@@ -834,6 +845,7 @@ async def chat_send(payload: ChatSendRequest, request: Request):
             database_data = final_state.get("database_data", "")
             plot_metadata = final_state.get("plot_metadata", "")
             plot_data = final_state.get("plot_data", "")
+            query_summary = final_state.get("query_summary", "")
             route_task = final_state.get("route_task", "")
             skip_sql_data_cards = route_task == "PLOT_ONLY"
 
@@ -852,13 +864,13 @@ async def chat_send(payload: ChatSendRequest, request: Request):
                 if database_data:
                     normalized = _normalize_query_result(database_data)
                     if normalized:
-                        yield _sse({'type': 'query_data', 'content': '', 'queryResult': normalized})
+                        yield _sse({'type': 'query_data', 'content': '', 'queryResult': normalized, 'summary': query_summary})
                         has_data = True
                         sent_data = True
                 if not has_data:
-                    clean_result = _clean_process_tags(query_result)
+                    clean_result = _clean_process_tags(query_result) or query_summary
                     if clean_result:
-                        yield _sse({'type': 'query_result', 'content': clean_result})
+                        yield _sse({'type': 'query_result', 'content': clean_result, 'summary': query_summary})
                         sent_data = True
 
             # 卡片3: 图表
@@ -889,6 +901,8 @@ async def chat_send(payload: ChatSendRequest, request: Request):
             if sql and not skip_sql_data_cards:
                 assistant_metadata['sqlContent'] = sql
             if sent_data and not skip_sql_data_cards:
+                if query_summary:
+                    assistant_metadata['querySummary'] = query_summary
                 # 提取最后规范化结果：复用 _normalize_query_result 逻辑
                 normalized_final = None
                 if database_data:

@@ -383,6 +383,8 @@ async def delete_fewshot(fewshot_id: str):
 @router.post("/sync-schema")
 async def sync_schema(request: Request):
     global _sync_status
+    uid = get_current_user_id(request)
+    db_config = get_user_config(uid).get("db")
     with _sync_lock:
         if _sync_status["status"] == "running":
             return ApiResponse(success=False, error="同步任务正在进行中")
@@ -398,7 +400,7 @@ async def sync_schema(request: Request):
             with _sync_lock:
                 _sync_status["progress"] = 30
                 _sync_status["message"] = "正在同步..."
-            await sync_database_to_neo4j()
+            await sync_database_to_neo4j(db_config=db_config)
             with _sync_lock:
                 _sync_status["status"] = "completed"
                 _sync_status["progress"] = 100

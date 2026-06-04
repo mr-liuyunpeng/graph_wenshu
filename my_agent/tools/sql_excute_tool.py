@@ -42,6 +42,8 @@ def create_sql_executor_tool(db_connector: DatabaseConnector):
             result = db_connector.execute_query(sql)
             logger.info(f"[TOOL_EXECUTE_SUCCESS] 查询成功，返回 {result}")
             tool_context.session.state["database_data"] = sanitize_for_state(result)
+            tool_context.session.state["error"] = ""
+            tool_context.session.state["sql_query_success"] = True
             # 方法2：在返回值中包含 SQL（备用方案）
             # LLM 会看到这个 SQL，但不会自动写入 session.state
             # 【重要】格式化 SQL 便于 LLM 提取和记录
@@ -57,6 +59,9 @@ def create_sql_executor_tool(db_connector: DatabaseConnector):
             
         except Exception as e:
             error_msg = str(e)
+            if tool_context and hasattr(tool_context, "session") and tool_context.session:
+                tool_context.session.state["error"] = error_msg
+                tool_context.session.state["sql_query_success"] = False
             logger.error(f"[TOOL_EXECUTE_FAIL] SQL 执行出错: {error_msg}")
             logger.error(f"[TOOL_ERROR_DETAIL] 异常信息: {error_msg}")
             
